@@ -14,7 +14,7 @@ import optimizer_v2 as _opt_v2
 from scenarios import list_scenarios, save_scenario, save_mc_summary, load_scenario, delete_scenario, load_tracking, save_tracking, get_last_used_scenario, set_last_used_scenario, validate_scenario_name
 from constants import CONTRIBUTION_LIMITS
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 st.set_page_config(page_title=f"Retirement Planner v{__version__}", layout="wide")
 

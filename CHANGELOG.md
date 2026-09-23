@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project uses semantic
 versioning.
 
+## [2.0.1] — 2026-09-23
+
+Bug-fix release focused on required minimum distributions, plus a small scenario-
+comparison enhancement.
+
+### Fixed
+- **Owner-aware RMDs** — `simulate_retirement` computed every traditional
+  account's RMD off the primary's age, ignoring the per-account `owner` flag. A
+  spouse-owned traditional account is now driven by the spouse's own age
+  (reverting to the primary after a survivor rollover), so couples with an age
+  gap are no longer forced onto a single schedule. Each spouse's account uses
+  its own balance and age (the Uniform Lifetime Table per-owner rule; balances
+  are never combined).
+- **SECURE 2.0 birth-year RMD start age** — the Required Beginning Age was
+  hardcoded at 73 for everyone. It now follows the SECURE 2.0 schedule (73 for
+  those born 1951–1959, **75 for born 1960+**), derived per person from their
+  birth year via the new `PLAN_BASE_YEAR` anchor and
+  `rmd_start_age_for_birth_year()`. The default Roth-conversion window end tracks
+  the primary's actual start age. Both fixes flow through the Monte Carlo
+  engines and all optimizers automatically (they delegate to
+  `simulate_retirement`).
+
+### Added
+- **Tax-adjusted portfolio in scenario comparison** — the "Compare with another
+  scenario" table gained a **Tax-Adjusted at End of Plan** row so two scenarios'
+  legacies compare apples-to-apples.
+
+### Notes
+- Not modeled (unchanged): the Joint Life and Last Survivor table for a
+  sole-beneficiary spouse more than 10 years younger, and RMD divisors for ages
+  101–120 (fall back to the age-100 value).
+
 ## [2.0.0] — 2026-07-18
 
 Major release. The headline change is **tax-adjusted portfolio valuation**
