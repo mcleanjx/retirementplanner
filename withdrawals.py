@@ -1,7 +1,8 @@
 import copy
 import pandas as pd
 from constants import (
-    RMD_TABLE, RMD_START_AGE, STANDARD_DEDUCTION, BRACKET_CEILINGS, IRMAA_TIERS,
+    RMD_TABLE, RMD_START_AGE, PLAN_BASE_YEAR, rmd_start_age_for_birth_year,
+    STANDARD_DEDUCTION, BRACKET_CEILINGS, IRMAA_TIERS,
     ACA_FPL_CLIFF_RATIO,
 )
 from taxes import (
@@ -18,8 +19,13 @@ TAXABLE_TYPES = {"taxable", "reit"}
 BANK_TYPES = {"bank"}
 
 
-def _rmd_divisor(age: int) -> float:
-    if age < RMD_START_AGE:
+def _rmd_divisor(age: int, start_age: int = RMD_START_AGE) -> float:
+    """Uniform Lifetime Table divisor for `age`, or 0 before the owner's RMD start age.
+
+    The divisor for a given age is independent of when RMDs began; only the
+    subject-to-RMD gate depends on the owner's SECURE 2.0 start age.
+    """
+    if age < start_age:
         return 0.0
     return RMD_TABLE.get(age, RMD_TABLE.get(min(age, max(RMD_TABLE.keys())), 6.4))
 
@@ -317,6 +323,13 @@ def simulate_retirement(
     withdrawal_strategy = assumptions.get("withdrawal_strategy", "tax_efficient")
     current_age = profile["current_age"]
 
+    # Per-person SECURE 2.0 RMD start age, derived from birth year (PLAN_BASE_YEAR − age
+    # today). Each spouse's traditional accounts are subject to RMDs on their OWN age and
+    # OWN start age; combining balances or using one partner's age is not how RMDs work.
+    primary_rmd_start = rmd_start_age_for_birth_year(PLAN_BASE_YEAR - current_age)
+    _spouse_age_today = profile.get("spouse_age", current_age)
+    spouse_rmd_start = rmd_start_age_for_birth_year(PLAN_BASE_YEAR - _spouse_age_today)
+
     # Initial spending target (nominal at retirement)
     total_portfolio = sum(a["balance"] for a in accts)
     spending_mode = assumptions.get("spending_mode", "swr")
@@ -471,17 +484,28 @@ def simulate_retirement(
         # --- Step 1: Mandatory / passive income ---
         ordinary_income = 0.0
         ltcg_income = 0.0
-        # RMDs
+        # RMDs — each traditional account's RMD is driven by ITS OWNER's own age and own
+        # SECURE 2.0 start age (spouse-owned accounts use the spouse's age). After a survivor
+        # transition the survivor rolls the deceased's accounts into their own, so everything
+        # reverts to the primary's age.
         rmd_total = 0.0
         rmd_detail: dict[str, float] = {}
         for a in accts:
-            if a["type"] in TRADITIONAL_TYPES and age >= RMD_START_AGE:
-                divisor = _rmd_divisor(age)
-                rmd = a["balance"] / divisor if divisor > 0 else 0.0
-                actual, oi, lg = _withdraw_from(a, rmd)
-                ordinary_income += oi
-                rmd_total += actual
-                rmd_detail[a["name"]] = rmd_detail.get(a["name"], 0.0) + actual
+            if a["type"] not in TRADITIONAL_TYPES:
+                continue
+            is_spouse_acct = (a.get("owner", "self") == "spouse"
+                              and spouse_age is not None
+                              and not survivor_triggered)
+            owner_age = spouse_age if is_spouse_acct else age
+            owner_start = spouse_rmd_start if is_spouse_acct else primary_rmd_start
+            if owner_age is None or owner_age < owner_start:
+                continue
+            divisor = _rmd_divisor(owner_age, owner_start)
+            rmd = a["balance"] / divisor if divisor > 0 else 0.0
+            actual, oi, lg = _withdraw_from(a, rmd)
+            ordinary_income += oi
+            rmd_total += actual
+            rmd_detail[a["name"]] = rmd_detail.get(a["name"], 0.0) + actual
 
         # Social Security
         total_ss = 0.0
@@ -522,7 +546,7 @@ def simulate_retirement(
         conv_to_detail: dict[str, float] = {}
         if roth_conversion and roth_conversion.get("enabled"):
             conv_start = roth_conversion.get("start_age", retirement_age)
-            conv_end = roth_conversion.get("end_age", min(ss_start - 1, RMD_START_AGE - 1))
+            conv_end = roth_conversion.get("end_age", min(ss_start - 1, primary_rmd_start - 1))
             if conv_start <= age <= conv_end:
                 std_ded = STANDARD_DEDUCTION[current_fs] * bracket_factor
                 strategy = roth_conversion.get("strategy", "fill_to_bracket")

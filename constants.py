@@ -98,7 +98,24 @@ RMD_TABLE = {
     90: 12.2, 91: 11.5, 92: 10.8, 93: 10.1, 94:  9.5, 95:  8.9,
     96:  8.4, 97:  7.8, 98:  7.3, 99:  6.8, 100: 6.4,
 }
-RMD_START_AGE = 73
+RMD_START_AGE = 73  # default / back-compat; prefer rmd_start_age_for_birth_year() per person
+
+# Calendar year the plan is anchored to (tax brackets, "today"). Used to convert a
+# person's current age into a birth year for the SECURE 2.0 RMD-age schedule.
+PLAN_BASE_YEAR = 2026
+
+
+def rmd_start_age_for_birth_year(birth_year: int) -> int:
+    """Required Beginning Age under SECURE 2.0, by birth year.
+
+    Born 1950 or earlier → 72 (already elapsed for anyone in a 2026-anchored plan);
+    born 1951–1959 → 73; born 1960 or later → 75.
+    """
+    if birth_year <= 1950:
+        return 72
+    if birth_year <= 1959:
+        return 73
+    return 75
 
 # Social Security combined income thresholds for taxability
 SS_TAXABILITY = {

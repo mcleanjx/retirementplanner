@@ -554,6 +554,66 @@ class TestRmdDivisor:
         # Age 105 not in table; should fall back to 6.4 (age 100 value)
         assert _rmd_divisor(105) == 6.4
 
+    def test_divisor_respects_owner_start_age(self):
+        from withdrawals import _rmd_divisor
+        from constants import RMD_TABLE
+        # A born-1960+ owner (start age 75) has no RMD at 73/74.
+        assert _rmd_divisor(73, 75) == 0.0
+        assert _rmd_divisor(74, 75) == 0.0
+        assert _rmd_divisor(75, 75) == RMD_TABLE[75]
+        # An explicit start of 73 matches the historical default.
+        assert _rmd_divisor(73, 73) == RMD_TABLE[73]
+
+
+class TestRmdSecure2AndOwnership:
+    """SECURE 2.0 birth-year RMD start age, and owner-aware RMDs for couples."""
+
+    def test_start_age_by_birth_year(self):
+        from constants import rmd_start_age_for_birth_year as f
+        assert f(1950) == 72   # and earlier
+        assert f(1951) == 73
+        assert f(1959) == 73
+        assert f(1960) == 75
+        assert f(1975) == 75
+
+    def test_born_1960plus_rmd_starts_at_75_not_73(self):
+        from withdrawals import simulate_retirement
+        from constants import PLAN_BASE_YEAR, rmd_start_age_for_birth_year
+        # current_age=66 → born 1960 relative to PLAN_BASE_YEAR → RMD age 75.
+        assert rmd_start_age_for_birth_year(PLAN_BASE_YEAR - 66) == 75
+        p = _base_profile(current_age=66, retirement_age=66, life_expectancy=80,
+                          social_security_start_age=999)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=0)
+        df, _ = simulate_retirement([_trad_account(1_000_000)], p, a)
+        # No RMDs at 73/74 (the old hardcoded schedule would have taken them); first at 75.
+        assert df[df["age"].isin([73, 74])]["rmd_amount"].sum() == 0.0
+        assert df[df["age"] == 75]["rmd_amount"].iloc[0] > 0
+
+    def test_spouse_owned_account_uses_spouse_age(self):
+        """A younger spouse's traditional account defers RMDs to the spouse's own age,
+        while the older primary's account takes them — driven by each account's owner."""
+        from withdrawals import simulate_retirement
+        # Primary current_age=75 (born 1951 → RMD 73); spouse age 65 (born 1961 → RMD 75).
+        prim = _trad_account(500_000, name="Trad-Primary")
+        prim["id"] = "tp"
+        prim["owner"] = "self"
+        sp = _trad_account(500_000, name="Trad-Spouse")
+        sp["id"] = "ts"
+        sp["owner"] = "spouse"
+        p = _base_profile(filing_status="married_filing_jointly",
+                          current_age=75, spouse_age=65,
+                          retirement_age=65, life_expectancy=90,
+                          social_security_start_age=999, spouse_ss_start_age=999)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=0)
+        df, _ = simulate_retirement([prim, sp], p, a)
+        # Primary age 75 / spouse 65: primary account takes an RMD, spouse account does not.
+        r75 = df[df["age"] == 75].iloc[0]
+        assert r75["wd_Trad-Primary"] > 0
+        assert r75["wd_Trad-Spouse"] == 0.0
+        # Primary age 85 / spouse 75: the spouse account now begins its own RMDs.
+        r85 = df[df["age"] == 85].iloc[0]
+        assert r85["wd_Trad-Spouse"] > 0
+
 
 class TestGainRatio:
     def test_zero_balance(self):
@@ -687,9 +747,11 @@ class TestSimulateRetirement:
         assert df[df["age"] >= 70]["ss_income"].sum() > 0
 
     def test_rmd_triggers_at_73(self):
+        # current_age=71 (born 1955 relative to PLAN_BASE_YEAR) → SECURE 2.0 RMD age 73,
+        # with pre-RMD rows (71, 72) and post-RMD rows in the same run.
         df, _ = self._run(
             accounts=[_trad_account(500_000)],
-            profile_kw={"retirement_age": 65, "life_expectancy": 85},
+            profile_kw={"current_age": 71, "retirement_age": 65, "life_expectancy": 85},
         )
         assert df[df["age"] < 73]["rmd_amount"].sum() == 0.0
         assert df[df["age"] >= 73]["rmd_amount"].sum() > 0
@@ -697,9 +759,11 @@ class TestSimulateRetirement:
     def test_rmd_amount_formula(self):
         from constants import RMD_TABLE
         from withdrawals import simulate_retirement
-        # Single trad account, no other spending, just check rmd at 73
+        # Single trad account, no other spending, just check rmd at 73. current_age=73
+        # (born 1953 relative to PLAN_BASE_YEAR) puts this person on the born-1951–1959
+        # SECURE 2.0 schedule, so their RMD age is exactly 73.
         acct = _trad_account(balance=500_000)
-        p = _base_profile(retirement_age=73, life_expectancy=74,
+        p = _base_profile(current_age=73, retirement_age=73, life_expectancy=74,
                           social_security_start_age=999)
         a = _base_assumptions(spending_mode="fixed", annual_spending_target=0)
         df, _ = simulate_retirement([acct], p, a)
@@ -2855,38 +2919,67 @@ class TestMathAuditDemoScenario:
         assert self.ret_df[self.ret_df["age"] < 73]["rmd_amount"].sum() == 0.0
 
     def test_rmd_positive_while_traditional_balance_remains(self):
-        """RMDs are positive every year from age 73 in which a traditional account still
-        held a balance at the end of the prior year. Traditional accounts can deplete
-        before the total portfolio, after which RMDs are correctly $0 — so the invariant
-        is keyed to the remaining traditional balance, not to total-portfolio depletion."""
+        """RMDs are positive every year in which a traditional account whose OWNER has
+        reached their SECURE 2.0 RMD age still held a balance at the end of the prior year.
+        Each account is gated by its owner's own start age (spouse-owned accounts use the
+        spouse's age), so the invariant is keyed to RMD-active traditional balances, not to
+        total-portfolio depletion or a hardcoded start age."""
+        from constants import PLAN_BASE_YEAR, rmd_start_age_for_birth_year
+        prof = self.profile
+        current_age = prof["current_age"]
+        spouse_offset = prof.get("spouse_age", current_age) - current_age
+        primary_start = rmd_start_age_for_birth_year(PLAN_BASE_YEAR - current_age)
+        spouse_start = rmd_start_age_for_birth_year(
+            PLAN_BASE_YEAR - prof.get("spouse_age", current_age))
         df = self.ret_df.reset_index(drop=True)
-        trad_cols = [
-            f"bal_{a['name'].replace(' ', '_')}"
-            for a in self.accounts
-            if a["type"] in ("traditional_401k", "traditional_ira")
-        ]
-        trad_cols = [c for c in trad_cols if c in df.columns]
-        assert trad_cols, "No traditional balance columns found"
+        # (balance-column, owner start age, owner age offset from the primary's age)
+        trad = []
+        for a in self.accounts:
+            if a["type"] not in ("traditional_401k", "traditional_ira"):
+                continue
+            col = f"bal_{a['name'].replace(' ', '_')}"
+            if col not in df.columns:
+                continue
+            if a.get("owner", "self") == "spouse":
+                trad.append((col, spouse_start, spouse_offset))
+            else:
+                trad.append((col, primary_start, 0))
+        assert trad, "No traditional balance columns found"
         bad = []
         for i in range(1, len(df)):
-            if df.iloc[i]["age"] < 73:
-                continue
-            prior_trad = sum(df.iloc[i - 1][c] for c in trad_cols)
-            if prior_trad > 1.0 and df.iloc[i]["rmd_amount"] <= 0:
-                bad.append(int(df.iloc[i]["age"]))
-        assert not bad, f"RMD should be > 0 while a traditional balance remained, at ages {bad}"
+            primary_age = int(df.iloc[i]["age"])
+            active_prior_bal = sum(
+                df.iloc[i - 1][col]
+                for col, start, delta in trad
+                if primary_age + delta >= start
+            )
+            if active_prior_bal > 1.0 and df.iloc[i]["rmd_amount"] <= 0:
+                bad.append(primary_age)
+        assert not bad, f"RMD should be > 0 while an RMD-active traditional balance remained, at ages {bad}"
 
-    def test_rmd_amount_at_73_matches_formula(self):
-        """RMD at age 73 = (401k_bal + IRA_bal at end of age 72) / RMD_TABLE[73]."""
-        from constants import RMD_TABLE
+    def test_rmd_amount_at_start_age_matches_formula(self):
+        """RMD in the first RMD year = (sum of self-owned traditional balances at the end
+        of the prior year) / RMD_TABLE[start_age], where start_age is the primary's SECURE
+        2.0 RMD age (73 or 75 by birth year). The demo's traditional accounts are all
+        owner='self', so the aggregate RMD is driven by the primary's start age."""
+        import pytest as _pt
+        from constants import RMD_TABLE, PLAN_BASE_YEAR, rmd_start_age_for_birth_year
         df = self.ret_df
-        row_72 = df[df["age"] == 72].iloc[0]
-        row_73 = df[df["age"] == 73].iloc[0]
-        # Traditional accounts: "401(k)" and "IRA - Josh" (spaces → underscores in col names)
-        trad_bal = row_72["bal_401(k)"] + row_72["bal_IRA_-_Josh"]
-        expected = trad_bal / RMD_TABLE[73]
-        assert abs(row_73["rmd_amount"] - expected) < 100, (
-            f"RMD at 73: expected ≈{expected:,.0f}, got {row_73['rmd_amount']:,.0f}"
+        start_age = rmd_start_age_for_birth_year(PLAN_BASE_YEAR - self.profile["current_age"])
+        self_trad = [
+            a for a in self.accounts
+            if a["type"] in ("traditional_401k", "traditional_ira")
+            and a.get("owner", "self") == "self"
+        ]
+        assert self_trad, "expected self-owned traditional accounts in the demo scenario"
+        prior = df[df["age"] == start_age - 1]
+        row_start = df[df["age"] == start_age]
+        if prior.empty or row_start.empty:
+            _pt.skip(f"scenario does not span the RMD start age {start_age}")
+        trad_bal = sum(prior.iloc[0][f"bal_{a['name'].replace(' ', '_')}"] for a in self_trad)
+        expected = trad_bal / RMD_TABLE[start_age]
+        assert abs(row_start.iloc[0]["rmd_amount"] - expected) < 100, (
+            f"RMD at {start_age}: expected ≈{expected:,.0f}, got {row_start.iloc[0]['rmd_amount']:,.0f}"
         )
 
     # -----------------------------------------------------------------------
