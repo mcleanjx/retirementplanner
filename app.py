@@ -1044,12 +1044,21 @@ def main():
                         # tax) appear to have different year-1 spend.
                         _cmp_fixed_net = _cmp_data["assumptions"].get("spending_mode") == "fixed"
                         _cmp_spend_col = "net_spending_target" if _cmp_fixed_net else "spending_target"
+                        # Tax-adjusted end-of-plan value: read the pre-computed column (same
+                        # withdrawal-only discount rate as the current scenario's tax_adj_at_le),
+                        # falling back to the full portfolio if the column is absent.
+                        _cmp_portfolio_at_le = float(_cmp_le_row["total_portfolio"].iloc[0]) if not _cmp_le_row.empty else 0.0
+                        if not _cmp_le_row.empty and "tax_adj_total_portfolio" in _cmp_ret_df.columns:
+                            _cmp_tax_adj_at_le = max(0.0, float(_cmp_le_row["tax_adj_total_portfolio"].iloc[0]))
+                        else:
+                            _cmp_tax_adj_at_le = _cmp_portfolio_at_le
                         st.session_state["cmp_result"] = {
                             "name": _cmp_sel,
                             "total_at_retirement": sum(a["balance"] for a in _cmp_accts_ret),
                             "longevity": f"Age {_cmp_depl}" if _cmp_depl else f"Lasts to {_cmp_le}+",
                             "spend_yr1": float(_cmp_ret_df[_cmp_spend_col].iloc[0]) if not _cmp_ret_df.empty else 0.0,
-                            "portfolio_at_le": float(_cmp_le_row["total_portfolio"].iloc[0]) if not _cmp_le_row.empty else 0.0,
+                            "portfolio_at_le": _cmp_portfolio_at_le,
+                            "tax_adj_at_le": _cmp_tax_adj_at_le,
                             "lifetime_taxes": _cmp_sum.get("lifetime_taxes", 0),
                             "lifetime_state_tax": float(_cmp_ret_df["state_tax"].sum()) if not _cmp_ret_df.empty and "state_tax" in _cmp_ret_df.columns else 0.0,
                             "lifetime_healthcare": _cmp_sum.get("lifetime_healthcare", 0),
@@ -1072,6 +1081,7 @@ def main():
                         "Portfolio Longevity",
                         "Year 1 Annual Spending",
                         "Portfolio at End of Plan",
+                        "Tax-Adjusted at End of Plan",
                         "Lifetime Taxes",
                         "    — Federal",
                         "    — State",
@@ -1082,6 +1092,7 @@ def main():
                         longevity_str,
                         f"${annual_withdrawal:,.0f}",
                         f"${portfolio_at_le:,.0f}",
+                        f"${tax_adj_at_le:,.0f}",
                         f"${summary['lifetime_taxes']:,.0f}",
                         f"${_cur_fed:,.0f}",
                         f"${_cur_state:,.0f}",
@@ -1092,6 +1103,7 @@ def main():
                         _cmp_result["longevity"],
                         f"${_cmp_result['spend_yr1']:,.0f}",
                         f"${_cmp_result['portfolio_at_le']:,.0f}",
+                        f"${_cmp_result.get('tax_adj_at_le', _cmp_result['portfolio_at_le']):,.0f}",
                         f"${_cmp_result['lifetime_taxes']:,.0f}",
                         f"${_cmp_fed:,.0f}",
                         f"${_cmp_state:,.0f}",
