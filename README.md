@@ -65,6 +65,10 @@ Scenario data is stored in `scenarios/` and tracking data in `scenarios/tracking
 
 ## Releases
 
+### Unreleased
+- **RMD fixes** — required minimum distributions now (1) use each account **owner's own age** rather than the primary's, so a spouse-owned traditional account follows the spouse's schedule instead of being forced onto the primary's, and (2) apply the **SECURE 2.0 birth-year start age** (73 for those born 1951–1959, **75 for born 1960+**) instead of a hardcoded 73. Both flow through the Monte Carlo engines and optimizers automatically
+- **Scenario comparison** — the "Compare with another scenario" table gained a **Tax-Adjusted at End of Plan** row so two scenarios' legacies compare apples-to-apples
+
 ### v2.0 — July 2026
 - **Tax-adjusted portfolio valuation** threaded through the deterministic sim, both Monte Carlo engines, the optimizer, and the UI — legacy figures are discounted for embedded tax so strategies compare apples-to-apples
 - **ACA premium subsidy modeled as a real cost** (opt-in) — the pre-65 marketplace Premium Tax Credit and its 400%-FPL cliff are now priced into the simulation and the fixed-net solver, matching how IRMAA is already handled
