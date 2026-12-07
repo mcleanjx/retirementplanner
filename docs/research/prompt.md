@@ -81,7 +81,7 @@ Users should be able to add, edit, and remove multiple investment accounts. Each
 
 **Economic Assumptions:**
 - Inflation rate (default: 3%)
-- **Tax bracket inflation rate** (default: 2.5%) — annual rate at which all federal (and CA) bracket thresholds, standard deductions, NIIT thresholds, and IRMAA tier thresholds are scaled forward each simulation year. Applied as `bracket_factor = (1 + rate)^(age - current_age)` to all threshold constants. **SS taxability thresholds are intentionally NOT indexed** — they have been frozen by Congress since 1984, so the simulation correctly models increasing SS taxability via bracket creep over time.
+- **Tax bracket inflation rate** (default: 2.5%) — annual rate at which all federal (and CA) bracket thresholds, standard deductions, and IRMAA tier thresholds are scaled forward each simulation year. **CORRECTION (v2.1.0):** this spec previously listed NIIT thresholds as scaled. They are **not** — IRC §1411(b) fixes them at $200k/$250k with no indexing, exactly like the SS taxability thresholds noted below. Scaling them reached $524k MFJ by year 30 and understated NIIT by a growing margin. Applied as `bracket_factor = (1 + rate)^(age - current_age)` to all threshold constants. **SS taxability thresholds are intentionally NOT indexed** — they have been frozen by Congress since 1984, so the simulation correctly models increasing SS taxability via bracket creep over time.
 - Safe withdrawal rate (default: 4%)
 - Expected return during retirement (default: 5%, typically more conservative than accumulation)
 - **Withdrawal strategy** (radio button):
@@ -129,6 +129,7 @@ Taxable brokerage, REIT, and rental income generate taxable income every year �
   - `ltcg_tax = calculate_ltcg_tax(qual_div, max(0, current_income - std_ded), filing_status)`
   - Plus CA state tax on qualified dividends (CA taxes LTCGs as ordinary income)
 - Show this as an annual cost line in the accumulation projection table (it does not reduce the account balance — the user pays it from other income — but it is a real cash drag to display).
+- **NOTE (v2.1.0):** this remains the default, but it is a convention, not a free lunch: for a 30-year California accumulator saving half in a brokerage, deducting it costs ~6.6% of the retirement-date portfolio (~12.6% of the taxable sleeve — the "~13%" quoted here before v2.3.0 was the sleeve figure, mislabelled as the portfolio), which then seeds every retirement, Monte Carlo and optimizer run. The `deduct_accumulation_tax_drag` assumption takes it out of the balances instead, and the UI note now states explicitly which of the two is in force.
 
 **Output:**
 - Ending balance for each account at retirement
@@ -163,6 +164,7 @@ Each retirement year, execute the following steps in order:
 
 **Step 2 — Calculate Social Security taxable amount**
 - Combined income = AGI (so far) + 50% of total SS benefit
+- **CORRECTION (v2.1.0):** "AGI" here means AGI *including capital gains and qualified dividends* — the implementation originally passed ordinary income only. More importantly, computing this at Step 2 is itself wrong: the taxable share depends on the **whole year's** AGI, so Roth conversions (Step 3), harvested/rebalanced gains (Step 4) and discretionary traditional withdrawals (Step 5) all belong in provisional income. Evaluating it early meant none of them could trigger the SS "tax torpedo", which is one of the main costs of a gap-year Roth conversion. `ordinary_income` is now carried **exclusive** of taxable SS until Step 6, where the taxable share is re-derived from the complete AGI; earlier steps use `_taxable_ss` for their headroom tests and the conversion solves the resulting fixed point.
 - SS taxable portion: 0% if combined income < $32,000 MFJ / $25,000 Single; 50% up to $44,000 MFJ / $34,000 Single; 85% above that
 - Add taxable SS to ordinary income running total
 - **Note:** These SS taxability thresholds are NOT inflation-adjusted (see bracket inflation rate note in Section 2). This is intentional — it accurately models the real-world effect of increasing SS taxability over time.
@@ -693,7 +695,9 @@ port_vol  = stock_pct × equity_vol + (1 − stock_pct) × bond_vol   # blended 
 r ~ N(port_mean, port_vol)
 balance *= (1 + max(−0.60, r))       # floor at −60%
 ```
-The expected return equals `ret_return` (the global Retirement Return Rate from Assumptions), matching the deterministic simulation exactly. Stock allocation scales only the path volatility — a 60/40 portfolio is more volatile than a 20/80 portfolio, but both have the same expected return. The 50th-percentile MC path sits slightly below the deterministic line due to unavoidable volatility drag (geometric mean ≈ arithmetic mean − σ²/2).
+The expected return equals `ret_return` (the global Retirement Return Rate from Assumptions), matching the deterministic simulation exactly. Stock allocation scales only the path volatility — a 60/40 portfolio is more volatile than a 20/80 portfolio, but both have the same expected return.
+
+**CORRECTION (v2.1.0):** the claim that the median path sits only "slightly" below the deterministic line was wrong, and the parity claim was true only of the *arithmetic* mean. The deterministic engine **compounds** `ret_return`, so it is a CAGR; calibrating the log-normal so its arithmetic mean equals the same number put the median trial σ²/2 lower — measured at 4.33% against a 5.00% input, i.e. the median path ~17% below the deterministic baseline over 30 years, before any sequence-of-returns effect. The volatility drag is not "unavoidable" here; it was an artifact of the two engines reading one input two different ways. `return_rate_convention` now defaults to `geometric`, converting at portfolio level so the median trial compounds at the rate the user actually entered. Set it to `arithmetic` to restore the behaviour described above.
 
 For bank accounts: `N(own_rate, equity_vol × 0.10)` — near-deterministic.
 For rental property: `N(own_rate, equity_vol × 0.40)` — lower vol than equities, not split by stock/bond.
@@ -822,6 +826,7 @@ Tab 9 provides a spreadsheet-style editor for bulk-updating account parameters w
 - Current Value ($) — `balance`
 - Current Basis ($) — `basis`
 - Return Rate (%) — capital appreciation only, does NOT include dividend yields
+  - **NOTE (v2.3.0):** this convention is correct and binding, but until v2.3.0 only the *retirement* phase implemented it. `project_accumulation` taxed the yields and never credited them, so an account compounded at the bare price rate instead of the Total Return printed one line below. Accumulation now reinvests the distribution (net of its tax when `deduct_accumulation_tax_drag` is on) and steps basis up by it. The MC CMA presets remain total-return figures used in this price-only slot — see `CONSIDERATIONS.md`.
 - Use Global Rate — checkbox; uses global `retirement_return_rate` during withdrawal phase
 - Qual. Div Yield (%) — taxable / REIT accounts only
 - Ord. Income Yield (%) — taxable / REIT accounts only

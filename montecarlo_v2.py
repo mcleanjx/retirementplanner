@@ -139,6 +139,32 @@ def _deterministic_year_returns(accts: list[dict], ret_return: float) -> dict:
     return out
 
 
+def _log_mu(mean: float, vol: float) -> float:
+    """Log-space drift for a log-normal annual return whose ARITHMETIC mean is `mean`.
+
+    E[1+r] = exp(log_mu + vol^2/2) = 1 + mean, so the distribution's expected value is
+    `mean` and its median is lower by vol^2/2 — the volatility drag.
+    """
+    return np.log(max(1e-6, 1.0 + mean)) - 0.5 * vol ** 2
+
+
+def _geo_to_arith(geo_mean: float, vol: float) -> float:
+    """Arithmetic mean that yields `geo_mean` as the realized compound (CAGR) return.
+
+    geometric ~= arithmetic - vol^2/2, so arithmetic = geometric + vol^2/2.
+    """
+    return geo_mean + 0.5 * vol ** 2
+
+
+def _portfolio_vol(stock_pct: float, equity_vol: float, bond_vol: float, corr: float) -> float:
+    """Volatility of the blended stock/bond portfolio."""
+    w = stock_pct
+    var = ((w * equity_vol) ** 2
+           + ((1.0 - w) * bond_vol) ** 2
+           + 2.0 * w * (1.0 - w) * corr * equity_vol * bond_vol)
+    return float(np.sqrt(max(0.0, var)))
+
+
 def _equity_bond_means(stock_pct: float, target_return: float) -> tuple[float, float]:
     """
     Scale equity and bond expected returns so their weighted average equals
@@ -215,6 +241,8 @@ def _build_market_returns(
     crash_magnitude: float,
     eq_mean_override: float | None = None,
     bd_mean_override: float | None = None,
+    geometric_means: bool = True,
+    equity_bond_corr: float = DEFAULT_EQUITY_BOND_CORR,
 ) -> list[dict]:
     """
     Per-simulation-year, per-account return dicts replicating the v2 CMA log-normal
@@ -228,6 +256,18 @@ def _build_market_returns(
     own_rate) so user-specified rates remain authoritative.
     """
     bond_pct = 1.0 - stock_pct
+    # Convention bridge. The deterministic engine compounds the user's rate directly
+    # (`balance *= (1 + ret_return)` each year), so that rate is a COMPOUND/CAGR
+    # expectation — as are the published CMAs. A log-normal draw calibrated so its
+    # arithmetic mean equals that number compounds ~vol^2/2 lower, which left the median
+    # MC path ~17% under the deterministic baseline it is drawn against over 30 years,
+    # purely as an artifact of the two engines reading the same input differently.
+    #
+    # The correction belongs at PORTFOLIO level, not per sleeve: it is the blended
+    # portfolio whose compound return must match the user's target, and shifting each
+    # sleeve separately overshoots by the diversification benefit. For CMA presets the
+    # published figures are per-sleeve, so those are converted per sleeve.
+    port_vol = _portfolio_vol(stock_pct, equity_vol, bond_vol, equity_bond_corr)
     out: list[dict] = []
     for t, age in enumerate(ages):
         ez = float(equity_zs[t])
@@ -238,25 +278,32 @@ def _build_market_returns(
             if atype == "bank":
                 base = a.get("return_rate", 0.04)
                 v = equity_vol * 0.10
-                log_mu = np.log(max(1e-6, 1.0 + base)) - 0.5 * v ** 2
-                r = float(np.exp(log_mu + v * ez) - 1.0)
+                if geometric_means:
+                    base = _geo_to_arith(base, v)
+                r = float(np.exp(_log_mu(base, v) + v * ez) - 1.0)
             elif atype == "rental_property":
                 base = a.get("return_rate", 0.04)
                 v = equity_vol * 0.40
-                log_mu = np.log(max(1e-6, 1.0 + base)) - 0.5 * v ** 2
-                r = float(np.exp(log_mu + v * bz) - 1.0)
+                if geometric_means:
+                    base = _geo_to_arith(base, v)
+                r = float(np.exp(_log_mu(base, v) + v * bz) - 1.0)
             else:
                 if eq_mean_override is not None and a.get("use_global_return_rate", True):
                     eq_mean, bd_mean = eq_mean_override, bd_mean_override
+                    if geometric_means:
+                        eq_mean = _geo_to_arith(eq_mean, equity_vol)
+                        bd_mean = _geo_to_arith(bd_mean, bond_vol)
                 else:
                     port_mean = (
                         a.get("return_rate", ret_return)
                         if not a.get("use_global_return_rate", True)
                         else ret_return
                     )
+                    if geometric_means:
+                        port_mean = _geo_to_arith(port_mean, port_vol)
                     eq_mean, bd_mean = _equity_bond_means(stock_pct, port_mean)
-                eq_log_mu = np.log(max(1e-6, 1.0 + eq_mean)) - 0.5 * equity_vol ** 2
-                bd_log_mu = np.log(max(1e-6, 1.0 + bd_mean)) - 0.5 * bond_vol ** 2
+                eq_log_mu = _log_mu(eq_mean, equity_vol)
+                bd_log_mu = _log_mu(bd_mean, bond_vol)
                 eq_r = float(np.exp(eq_log_mu + equity_vol * ez) - 1.0)
                 bd_r = float(np.exp(bd_log_mu + bond_vol * bz) - 1.0)
                 r = stock_pct * eq_r + bond_pct * bd_r
@@ -288,6 +335,7 @@ def _mc_single_run_v2(
     eq_mean_override: float | None = None,
     bd_mean_override: float | None = None,
     deterministic_first_year: bool = False,
+    equity_bond_corr: float = DEFAULT_EQUITY_BOND_CORR,
 ) -> tuple[list[float], dict]:
     """One trial: build the stochastic return/inflation paths and run the full plan.
     Returns (portfolio_by_age, trial_summary) where trial_summary carries depletion
@@ -307,10 +355,13 @@ def _mc_single_run_v2(
     inflation_mean = assumptions.get("inflation_rate", 0.03)
     ret_return = assumptions.get("retirement_return_rate", 0.065)
 
+    # "geometric" (default) makes the median trial compound at the user's stated return,
+    # so the MC fan is centred on the deterministic baseline it is drawn against.
+    geometric_means = assumptions.get("return_rate_convention", "geometric") != "arithmetic"
     market_returns = _build_market_returns(
         accts, ages, equity_zs, bond_zs, equity_vol, bond_vol,
         ret_return, stock_pct, crash_years, crash_magnitude,
-        eq_mean_override, bd_mean_override,
+        eq_mean_override, bd_mean_override, geometric_means, equity_bond_corr,
     )
     inflation_sequence = [
         float(max(-0.01, inflation_mean + INFLATION_VOL * float(infl_zs[t])))
@@ -425,7 +476,7 @@ def run_monte_carlo_v2(
             crash_years, crash_magnitude, stock_pct,
             withdrawal_mode, spending_floor,
             eq_mean_override, bd_mean_override,
-            deterministic_first_year,
+            deterministic_first_year, equity_bond_corr,
         )
         all_runs.append(bal_series)
         spend_per_trial.append(trial_summary["lifetime_spend"])

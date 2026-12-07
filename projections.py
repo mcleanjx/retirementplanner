@@ -1,6 +1,11 @@
 import pandas as pd
 from taxes import marginal_rate, calculate_ltcg_tax
 from constants import STANDARD_DEDUCTION, CA_ORDINARY_BRACKETS, CA_STANDARD_DEDUCTION
+# Rent cannot be reinvested in the property that produced it, so it needs a destination
+# account. _reinvest_surplus is the project's single source of truth for that choice
+# (highest-effective-return taxable account, else bank) and already guarantees the cash is
+# never silently destroyed; duplicating the selection here would let the two phases drift.
+from withdrawals import _reinvest_surplus
 
 
 def _ca_marginal_rate(income: float, filing_status: str) -> float:
@@ -46,6 +51,20 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
     state = profile.get("state", "california")
     state_rate = profile.get("state_tax_rate", 0.0)
     fed_rate, ltcg_rate = _default_tax_rates(filing_status, current_income)
+    # The return rate is CAPITAL APPRECIATION ONLY — it excludes the dividend and interest
+    # yields, which the Accounts tab adds to it to advertise an account's "Total Return"
+    # (docs/research/prompt.md:828,835). So the yield is real cash the account distributes,
+    # and during accumulation a saver reinvests it: it must be credited to the balance and
+    # step the basis up, or the account cannot earn the total return the app promises.
+    #
+    # The annual tax on that income is DISPLAYED but not deducted by default: the spec
+    # assumes a still-working saver pays it out of salary. That holds only while there is
+    # salary to pay it from. Measured on a 30-year California accumulator saving half in a
+    # brokerage, deducting it costs ~6.6% of the retirement-date portfolio (~12.6% of the
+    # taxable sleeve) — and that balance sheet seeds every downstream retirement, Monte
+    # Carlo and optimizer run. Opt in to deduct it, in which case the tax comes out of the
+    # distribution it is levied on rather than out of principal.
+    deduct_drag = bool(assumptions.get("deduct_accumulation_tax_drag", False))
 
     # Deep copy accounts so we mutate local state
     import copy
@@ -54,6 +73,11 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
     rows = []
 
     for age in range(current_age, retirement_age + 1):
+        # Rent is pooled and placed AFTER the per-account pass: depositing it mid-loop would
+        # land in an account whose start-of-year snapshot had already been taken (or not yet),
+        # making the projection depend on account order in the scenario file.
+        pending_cash = 0.0
+        pending_rows: list[int] = []
         for a in accts:
             atype = a["type"]
             # Record start-of-year balance so age == current_age shows initial balances
@@ -80,6 +104,19 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
                     + (qual_div * eff_state if state == "california" else 0)
                 )
 
+            # Cash the account distributes this year. With the drag deducted, the tax comes
+            # out of the income it is levied on rather than out of principal; otherwise the
+            # gross distribution is reinvested and the tax is paid from salary.
+            net_income = max(0.0, passive_income - tax_drag) if deduct_drag else passive_income
+
+            reinvested = 0.0
+            if age < retirement_age and net_income > 0:
+                if atype in TAXABLE_TYPES:
+                    reinvested = net_income          # DRIP back into the fund that paid it
+                elif atype == "rental_property":
+                    pending_cash += net_income       # provisional; zeroed below if unplaceable
+                    reinvested = net_income
+
             rows.append({
                 "age": age,
                 "account_id": a["id"],
@@ -90,7 +127,10 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
                 "unrealized_gain": max(0.0, bal - basis),
                 "passive_income": passive_income,
                 "tax_drag": tax_drag,
+                "income_reinvested": reinvested,
             })
+            if atype == "rental_property" and reinvested > 0:
+                pending_rows.append(len(rows) - 1)
 
             # Grow balance only during accumulation years; retirement_age row shows
             # start-of-retirement balances and accts retains those values for simulate_retirement.
@@ -106,6 +146,13 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
                     rate = assumptions.get("retirement_return_rate", 0.07)
                 bal *= (1 + rate)
 
+                # Credited after growth, like contributions below: the distribution is paid
+                # out across the year, so giving it a full year of appreciation would
+                # overstate it. Steps basis up, since it is after-tax money going back in.
+                if atype in TAXABLE_TYPES and reinvested > 0:
+                    bal += reinvested
+                    basis += reinvested
+
                 if atype not in {"rental_property", "reit"}:
                     contrib = a.get("annual_contribution", 0.0)
                     match = 0.0
@@ -120,6 +167,16 @@ def project_accumulation(accounts: list[dict], profile: dict, assumptions: dict)
 
                 a["balance"] = bal
                 a["basis"] = basis
+
+        if pending_cash > 0:
+            _dest, _placed = _reinvest_surplus(
+                accts, pending_cash, assumptions.get("retirement_return_rate", 0.07)
+            )
+            if _placed <= 0:
+                # No taxable or bank account to hold it. Report it as not reinvested rather
+                # than leaving the row claiming cash that went nowhere.
+                for _i in pending_rows:
+                    rows[_i]["income_reinvested"] = 0.0
 
     df = pd.DataFrame(rows)
 

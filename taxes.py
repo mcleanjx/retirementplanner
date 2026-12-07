@@ -5,6 +5,9 @@ from constants import (
     CA_STANDARD_DEDUCTION, CA_ORDINARY_BRACKETS,
     MT_STANDARD_DEDUCTION, MT_ORDINARY_BRACKETS, MT_LTCG_BRACKETS,
     FPL_BASE, FPL_PER_ADDITIONAL, ACA_FPL_CLIFF_RATIO, ACA_APPLICABLE_PCT,
+    ADDITIONAL_STD_DEDUCTION_65, SENIOR_DEDUCTION_AMOUNT,
+    SENIOR_DEDUCTION_PHASEOUT_START, SENIOR_DEDUCTION_PHASEOUT_RATE,
+    SENIOR_DEDUCTION_LAST_YEAR,
 )
 
 
@@ -116,6 +119,46 @@ def calculate_aca_ptc(
         return 0.0  # 400% FPL cliff — no subsidy
     expected_contribution = _aca_applicable_pct(fpl_ratio) * max(0.0, magi)
     return max(0.0, min(benchmark_premium, benchmark_premium - expected_contribution))
+
+
+def standard_deduction_for(
+    filing_status: str,
+    age: int | None = None,
+    spouse_age: int | None = None,
+    bracket_factor: float = 1.0,
+    magi: float = 0.0,
+    plan_year: int | None = None,
+) -> float:
+    """Standard deduction including the age-65+ additions a retiree is entitled to.
+
+    Components:
+      * base standard deduction (inflation-indexed via bracket_factor);
+      * IRC Sec. 63(f) additional amount per individual 65+ (permanent, indexed);
+      * the OBBB Sec. 151(d)(5) "senior bonus" of $6,000 per individual 65+, which exists
+        only for tax years through SENIOR_DEDUCTION_LAST_YEAR (2028) and phases out at 6%
+        of MAGI above $75k single / $150k MFJ. Applied only when `plan_year` is supplied,
+        so callers that don't track a calendar year keep the permanent pieces alone.
+
+    `age`/`spouse_age` of None contribute nothing; spouse_age counts only for MFJ.
+    """
+    ded = STANDARD_DEDUCTION[filing_status] * bracket_factor
+    seniors = 0
+    if age is not None and age >= 65:
+        seniors += 1
+    if filing_status == "married_filing_jointly" and spouse_age is not None and spouse_age >= 65:
+        seniors += 1
+    if seniors == 0:
+        return ded
+
+    ded += ADDITIONAL_STD_DEDUCTION_65[filing_status] * bracket_factor * seniors
+
+    if plan_year is not None and plan_year <= SENIOR_DEDUCTION_LAST_YEAR:
+        bonus = SENIOR_DEDUCTION_AMOUNT * bracket_factor * seniors
+        start = SENIOR_DEDUCTION_PHASEOUT_START[filing_status] * bracket_factor
+        if magi > start:
+            bonus -= (magi - start) * SENIOR_DEDUCTION_PHASEOUT_RATE
+        ded += max(0.0, bonus)
+    return ded
 
 
 def calculate_ss_taxable_amount(
@@ -249,6 +292,8 @@ def calculate_year_taxes(
     net_investment_income: float | None = None,
     ss_taxable_amount: float | None = None,
     bracket_factor: float = 1.0,
+    irmaa_magi: float | None = None,
+    plan_year: int | None = None,
 ) -> dict:
     """
     Full annual tax calculation. Returns a dict with each component and total.
@@ -260,10 +305,17 @@ def calculate_year_taxes(
            Any other value falls back to flat state_tax_rate.
     ss_income: gross SS collected this year (used only by CA to exclude from state tax).
     bracket_factor: cumulative inflation multiplier applied to all bracket thresholds and
-                    standard deduction. SS taxability thresholds are intentionally not scaled
-                    (they are not CPI-indexed under current law).
+                    standard deduction. SS taxability thresholds and the NIIT thresholds are
+                    intentionally not scaled (neither is CPI-indexed under current law).
+    irmaa_magi: the MAGI that determines THIS year's IRMAA surcharge. Medicare uses the
+                return filed two years earlier, so callers running a multi-year simulation
+                should pass the lagged figure; None falls back to this year's MAGI.
+    plan_year: calendar year of this tax year. Enables the temporary OBBB senior deduction
+               (through 2028); None applies only the permanent age-65+ addition.
     """
-    std_ded = STANDARD_DEDUCTION[filing_status] * bracket_factor
+    magi = ordinary_income + ltcg_income
+    std_ded = standard_deduction_for(
+        filing_status, age, spouse_age, bracket_factor, magi, plan_year)
     ordinary_taxable = max(0.0, ordinary_income - std_ded)
 
     scaled_ord = [(u * bracket_factor if u is not None else None, r) for u, r in ORDINARY_BRACKETS[filing_status]]
@@ -277,11 +329,11 @@ def calculate_year_taxes(
     scaled_ltcg = [(u * bracket_factor if u is not None else None, r) for u, r in LTCG_BRACKETS[filing_status]]
     federal_ltcg = calculate_ltcg_tax(ltcg_taxable, ordinary_taxable, filing_status, scaled_ltcg)
 
-    magi = ordinary_income + ltcg_income
     # NII for NIIT: qualified dividends, capital gains, ordinary dividends, passive rental.
     # Caller should pass net_investment_income explicitly; fall back to ltcg_income only if omitted.
     nii = net_investment_income if net_investment_income is not None else ltcg_income
-    niit_threshold = NIIT_THRESHOLD[filing_status] * bracket_factor
+    # NOT scaled by bracket_factor — IRC Sec. 1411(b) thresholds are statutory and unindexed.
+    niit_threshold = NIIT_THRESHOLD[filing_status]
     federal_niit = calculate_niit(magi, nii, filing_status, niit_threshold)
 
     scaled_irmaa_tiers = [
@@ -290,7 +342,10 @@ def calculate_year_taxes(
          pb, pd)
         for mfj, sing, pb, pd in IRMAA_TIERS
     ]
-    federal_irmaa = calculate_irmaa(magi, filing_status, num_medicare_eligible, scaled_irmaa_tiers)
+    # IRMAA is set by the MAGI from two tax years earlier (see IRMAA_LOOKBACK_YEARS).
+    federal_irmaa = calculate_irmaa(
+        magi if irmaa_magi is None else irmaa_magi,
+        filing_status, num_medicare_eligible, scaled_irmaa_tiers)
 
     if state == "california":
         # ordinary_income includes only the taxable portion of SS (ss_taxable_amount).
@@ -332,6 +387,8 @@ def calculate_year_taxes(
         "total": total,
         "effective_rate": effective_tax_rate(total, max(1, ordinary_income + ltcg_income)),
         "magi": magi,
+        "irmaa_magi": magi if irmaa_magi is None else irmaa_magi,
+        "std_deduction": std_ded,
         "ordinary_taxable": ordinary_taxable,
         "irmaa_tier_crossed": federal_irmaa > 0,
     }

@@ -2,8 +2,8 @@ import copy
 import pandas as pd
 from constants import (
     RMD_TABLE, RMD_START_AGE, PLAN_BASE_YEAR, rmd_start_age_for_birth_year,
-    STANDARD_DEDUCTION, BRACKET_CEILINGS, IRMAA_TIERS,
-    ACA_FPL_CLIFF_RATIO,
+    BRACKET_CEILINGS, IRMAA_TIERS,
+    ACA_FPL_CLIFF_RATIO, IRMAA_LOOKBACK_YEARS,
 )
 from taxes import (
     calculate_year_taxes,
@@ -11,6 +11,9 @@ from taxes import (
     calculate_aca_ptc,
     aca_fpl,
     bracket_ceiling_for_rate,
+    standard_deduction_for,
+    calculate_ca_state_tax,
+    calculate_mt_state_tax,
 )
 
 TRADITIONAL_TYPES = {"traditional_401k", "traditional_ira"}
@@ -28,6 +31,102 @@ def _rmd_divisor(age: int, start_age: int = RMD_START_AGE) -> float:
     if age < start_age:
         return 0.0
     return RMD_TABLE.get(age, RMD_TABLE.get(min(age, max(RMD_TABLE.keys())), 6.4))
+
+
+def _taxable_ss(
+    ordinary_ex_ss: float,
+    ltcg_income: float,
+    total_ss: float,
+    filing_status: str,
+) -> float:
+    """Taxable portion of Social Security, from the FULL year's AGI.
+
+    Provisional ("combined") income per the IRS worksheet is AGI *excluding* SS, plus
+    tax-exempt interest, plus 50% of benefits — and AGI includes capital gains and
+    qualified dividends, not merely ordinary income.
+
+    Two defects this replaces:
+      * `ltcg_income` was omitted from provisional income entirely, so a retiree living on
+        qualified dividends was shown as owing no tax on their SS. ($60k SS + $70k of
+        qualified dividends understated taxable SS by $51,000 in a single year.)
+      * it was evaluated BEFORE Roth conversions and discretionary traditional withdrawals
+        were added to income, so those could not push SS into the 50%/85% tiers. That is
+        the "tax torpedo", and it is one of the main costs of a gap-year conversion.
+    """
+    if total_ss <= 0:
+        return 0.0
+    provisional = ordinary_ex_ss + ltcg_income + 0.5 * total_ss
+    return calculate_ss_taxable_amount(provisional, total_ss, filing_status)
+
+
+def _effective_return_rate(account: dict, global_rate: float) -> float:
+    """The growth rate Step 7 will actually apply to this account."""
+    if account["type"] in {"rental_property", "bank"} or not account.get("use_global_return_rate", True):
+        return account.get("return_rate", 0.05)
+    return global_rate
+
+
+def _reinvest_surplus(accts: list, amount: float, global_rate: float) -> tuple[str | None, float]:
+    """Deposit surplus cash into a deliberately chosen destination.
+
+    Preference: the highest-returning taxable account (surplus is after-tax cash, so a
+    brokerage is its correct home and the deposit steps basis up by the same amount), then
+    the highest-returning bank account. Returns (destination_name, amount_placed); a None
+    name means the plan holds no account that can take cash, and the caller must surface
+    that rather than let the money disappear.
+
+    Replaces a loop that deposited into whichever taxable-or-bank account came FIRST in
+    the account list. Two failures: with a bank listed ahead of a brokerage, decades of RMD
+    surplus were parked at the bank's rate (a 36% swing in final legacy on an otherwise
+    identical plan, driven purely by JSON ordering), and a plan with neither account type
+    matched nothing and destroyed the cash outright while still reporting it as reinvested.
+    """
+    if amount <= 0:
+        return None, 0.0
+    for types, set_basis in ((TAXABLE_TYPES, True), (BANK_TYPES, False)):
+        candidates = [a for a in accts if a["type"] in types]
+        if not candidates:
+            continue
+        dest = max(candidates, key=lambda a: _effective_return_rate(a, global_rate))
+        dest["balance"] += amount
+        if set_basis:
+            dest["basis"] = dest.get("basis", 0.0) + amount
+        return dest["name"], amount
+    return None, 0.0
+
+
+def _state_ltcg_marginal_rate(
+    state: str,
+    state_rate: float,
+    ordinary_income: float,
+    ltcg_income: float,
+    filing_status: str,
+    bracket_factor: float,
+) -> float:
+    """Marginal STATE tax on one more dollar of realized long-term capital gain.
+
+    Measured by finite difference against the real state bracket tables, so CA (which taxes
+    gains as ordinary income), MT (preferential 3.0%/4.1%) and flat-rate states are all
+    handled without duplicating their schedules.
+    """
+    step = 1000.0
+    if state == "california":
+        from constants import CA_STANDARD_DEDUCTION, CA_ORDINARY_BRACKETS
+        std = CA_STANDARD_DEDUCTION[filing_status] * bracket_factor
+        brk = [(u * bracket_factor if u is not None else None, r)
+               for u, r in CA_ORDINARY_BRACKETS[filing_status]]
+        f = lambda lg: calculate_ca_state_tax(ordinary_income, lg, 0.0, filing_status, std, brk)  # noqa: E731
+    elif state == "montana":
+        from constants import MT_STANDARD_DEDUCTION, MT_ORDINARY_BRACKETS, MT_LTCG_BRACKETS
+        std = MT_STANDARD_DEDUCTION[filing_status] * bracket_factor
+        brk = [(u * bracket_factor if u is not None else None, r)
+               for u, r in MT_ORDINARY_BRACKETS[filing_status]]
+        lbr = [(u * bracket_factor if u is not None else None, r)
+               for u, r in MT_LTCG_BRACKETS[filing_status]]
+        f = lambda lg: calculate_mt_state_tax(ordinary_income, lg, filing_status, std, brk, lbr)  # noqa: E731
+    else:
+        return max(0.0, state_rate)
+    return max(0.0, (f(ltcg_income + step) - f(ltcg_income)) / step)
 
 
 def _gain_ratio(account: dict) -> float:
@@ -90,15 +189,19 @@ def _discretionary_after_tax_net(
     num_medicare: int,
     state_rate: float,
     bracket_factor: float,
-    ss_taxable: float,
     aca_enabled: bool = False,
     aca_household: int = 1,
+    irmaa_magi: float | None = None,
+    plan_year: int | None = None,
 ) -> float:
     """Dry-run: compute after_tax_net for a given gross discretionary withdrawal.
 
-    When aca_enabled and the year is pre-65, healthcare cost is netted by the ACA premium
-    tax credit computed from this trial's MAGI, so the binary search feels the ACA cliff
-    (larger withdrawals raise MAGI and shrink the subsidy)."""
+    `ord_income_pre` EXCLUDES taxable Social Security; the taxable share is recomputed from
+    each trial's own AGI so the search feels the SS tax torpedo (a larger withdrawal raises
+    provisional income, which makes more of the benefit taxable, which requires a larger
+    withdrawal still). Likewise, when aca_enabled and the year is pre-65, healthcare cost is
+    netted by the ACA premium tax credit computed from this trial's MAGI, so the search
+    feels the ACA cliff."""
     # Shallow per-dict copy is sufficient and ~10x faster than deepcopy here: account
     # dicts hold only scalar values, and _withdraw_from only reassigns balance/basis
     # (never mutates a nested object), so the originals are not affected. This dry run
@@ -146,12 +249,14 @@ def _discretionary_after_tax_net(
             need -= w
             total_disc += w
     else:  # tax_efficient
-        std_ded = STANDARD_DEDUCTION[current_fs] * bracket_factor
+        std_ded = standard_deduction_for(current_fs, age, spouse_age, bracket_factor)
         traditional_ceiling = BRACKET_CEILINGS[current_fs].get(0.22, 1e9) * bracket_factor + std_ded
         for a in sorted([a for a in accts if a["type"] in TRADITIONAL_TYPES], key=lambda x: -x["balance"]):
             if need <= 0:
                 break
-            headroom = max(0.0, traditional_ceiling - oi)
+            # Taxable SS consumes the same bracket room, so it belongs in the headroom test.
+            headroom = max(0.0, traditional_ceiling - oi
+                           - _taxable_ss(oi, li, total_ss, current_fs))
             w, wi, _ = _withdraw_from(a, min(need, headroom))
             oi += wi
             need -= w
@@ -185,8 +290,9 @@ def _discretionary_after_tax_net(
 
     total_cash = rmd_total + total_disc + total_ss + rental_income + inv_ordinary + inv_ltcg
     nii = inv_ordinary + li + rental_income
+    ss_taxable = _taxable_ss(oi, li, total_ss, current_fs)
     taxes = calculate_year_taxes(
-        ordinary_income=oi,
+        ordinary_income=oi + ss_taxable,
         ltcg_income=li,
         filing_status=current_fs,
         state=state,
@@ -198,6 +304,8 @@ def _discretionary_after_tax_net(
         net_investment_income=nii,
         ss_taxable_amount=ss_taxable,
         bracket_factor=bracket_factor,
+        irmaa_magi=irmaa_magi,
+        plan_year=plan_year,
     )
     net_hc = hc_cost
     if aca_enabled and age < 65:
@@ -225,9 +333,10 @@ def _solve_discretionary_need(
     num_medicare: int,
     state_rate: float,
     bracket_factor: float,
-    ss_taxable: float,
     aca_enabled: bool = False,
     aca_household: int = 1,
+    irmaa_magi: float | None = None,
+    plan_year: int | None = None,
 ) -> float:
     """Bisect to find gross discretionary withdrawal yielding net_target after-tax net."""
     kw = dict(
@@ -248,9 +357,10 @@ def _solve_discretionary_need(
         num_medicare=num_medicare,
         state_rate=state_rate,
         bracket_factor=bracket_factor,
-        ss_taxable=ss_taxable,
         aca_enabled=aca_enabled,
         aca_household=aca_household,
+        irmaa_magi=irmaa_magi,
+        plan_year=plan_year,
     )
     if _discretionary_after_tax_net(0.0, **kw) >= net_target:
         return 0.0
@@ -375,6 +485,9 @@ def simulate_retirement(
     survivor_triggered = False
     current_fs = filing_status
 
+    harvest_skipped_years = 0
+    # Rolling MAGI history for the IRMAA two-year lookback (index = simulation year).
+    magi_history: list[float] = []
     lifetime_taxes = 0.0
     lifetime_healthcare = 0.0
     lifetime_passive_income = 0.0
@@ -402,9 +515,20 @@ def simulate_retirement(
     _gk_cum_infl_factor = 1.0
     _gk_min_real_ratio = 1.0
 
+    # Unmet spending need, in dollars, aggregated over the plan (see Step 6 detection).
+    lifetime_spending_shortfall = 0.0
+    years_with_shortfall = 0
+
     for year_idx, age in enumerate(range(sim_start_age, life_expectancy + 1)):
         spouse_age = age + spouse_age_offset if filing_status == "married_filing_jointly" else None
         bracket_factor = (1 + bracket_inflation) ** (age - current_age)
+        plan_year = PLAN_BASE_YEAR + (age - current_age)
+        # IRMAA is set by the tax return filed two years earlier. Until the simulation has
+        # two years of its own history the lagged MAGI is genuinely unknown (it would be
+        # pre-retirement salary, which this model does not track), so fall back to the
+        # current year rather than fabricate one.
+        _irmaa_magi = (magi_history[year_idx - IRMAA_LOOKBACK_YEARS]
+                       if year_idx >= IRMAA_LOOKBACK_YEARS else None)
         start_portfolio = sum(a["balance"] for a in accts)
         infl_this_year = inflation_sequence[year_idx] if inflation_sequence is not None else inflation
 
@@ -535,10 +659,13 @@ def simulate_retirement(
         passive_income_total = total_ss + rental_income + inv_ordinary + inv_ltcg
         lifetime_passive_income += passive_income_total
 
-        # --- Step 2: SS taxability ---
-        provisional = ordinary_income + 0.5 * total_ss
-        ss_taxable = calculate_ss_taxable_amount(provisional, total_ss, current_fs)
-        ordinary_income += ss_taxable
+        # --- Step 2: SS taxability (first pass) ---
+        # `ordinary_income` is held EXCLUSIVE of taxable SS all the way through Step 5, and
+        # the taxable share is re-derived at each decision point and finally in Step 6 from
+        # the complete year's AGI. The taxable portion depends on total AGI, which is not
+        # known until conversions (Step 3), harvested/rebalanced gains (Step 4) and
+        # discretionary withdrawals (Step 5) have been decided.
+        ss_taxable = _taxable_ss(ordinary_income, ltcg_income, total_ss, current_fs)
 
         # --- Step 3: Roth conversions ---
         roth_conversion_amount = 0.0
@@ -548,12 +675,25 @@ def simulate_retirement(
             conv_start = roth_conversion.get("start_age", retirement_age)
             conv_end = roth_conversion.get("end_age", min(ss_start - 1, primary_rmd_start - 1))
             if conv_start <= age <= conv_end:
-                std_ded = STANDARD_DEDUCTION[current_fs] * bracket_factor
+                # Age-aware deduction; the temporary senior bonus is deliberately omitted
+                # here (no plan_year) because it phases out on MAGI, which the conversion
+                # itself moves — a conservative headroom rather than a second fixed point.
+                std_ded = standard_deduction_for(current_fs, age, spouse_age, bracket_factor)
                 strategy = roth_conversion.get("strategy", "fill_to_bracket")
                 if strategy == "fill_to_bracket":
                     target_rate = roth_conversion.get("target_bracket", 0.12)
                     ceiling = bracket_ceiling_for_rate(target_rate, current_fs, bracket_factor) + std_ded
-                    headroom = max(0.0, ceiling - ordinary_income)
+                    # Converting raises AGI, which makes more SS taxable, which consumes the
+                    # very bracket room being filled. Solve that fixed point so the
+                    # conversion fills to the ceiling INCLUDING the taxable SS it creates.
+                    headroom = max(0.0, ceiling - ordinary_income - ss_taxable)
+                    for _ in range(6):
+                        _next = max(0.0, ceiling - ordinary_income - _taxable_ss(
+                            ordinary_income + headroom, ltcg_income, total_ss, current_fs))
+                        if abs(_next - headroom) < 1.0:
+                            headroom = _next
+                            break
+                        headroom = _next
                 elif strategy == "fixed_amount":
                     headroom = roth_conversion.get("fixed_amount", 0.0)
                 else:
@@ -588,6 +728,9 @@ def simulate_retirement(
                         roth_conversion_amount = convert
                         conversion_vintages[age] = conversion_vintages.get(age, 0) + convert
 
+        # Conversion decided: refresh taxable SS before the Step 4 harvest headroom uses it.
+        ss_taxable = _taxable_ss(ordinary_income, ltcg_income, total_ss, current_fs)
+
         # Conversion taxes must be paid in cash from the portfolio — not just silently reduce
         # after_tax_spending. Estimate using target bracket rate (or prev_eff_rate for fixed_amount)
         # and add to total_spending_need so the surplus-reinvestment check stays accurate.
@@ -608,7 +751,7 @@ def simulate_retirement(
         # so just shifts those gains into the 15% bucket and adds California state tax
         # on the harvest with no offsetting federal benefit.
         from constants import LTCG_BRACKETS
-        std_ded_now = STANDARD_DEDUCTION[current_fs] * bracket_factor
+        std_ded_now = standard_deduction_for(current_fs, age, spouse_age, bracket_factor)
         ltcg_zero_limit = LTCG_BRACKETS[current_fs][0][0] * bracket_factor
 
         # Estimate the LTCG the upcoming withdrawals will generate so we can reserve
@@ -638,10 +781,57 @@ def simulate_retirement(
         # True headroom = 0%-bracket space above dividends AND estimated withdrawal LTCG.
         ltcg_headroom = max(0.0,
             ltcg_zero_limit
-            - (ordinary_income - std_ded_now)
+            - (ordinary_income + ss_taxable - std_ded_now)   # taxable SS uses this room too
             - ltcg_income                    # dividends already realized
             - estimated_withdrawal_ltcg      # reserve space for withdrawal gains
         )
+
+        # --- Harvest economics: state tax now vs. federal benefit later ---
+        # Realizing a gain inside the 0% federal bracket is not free. Where the state taxes
+        # capital gains it costs state tax immediately, while the offsetting federal saving
+        # only materializes on gains actually SOLD during life: anything still held at death
+        # takes a stepped-up basis and is never taxed. Note that the headroom above
+        # deliberately reserves 0%-bracket room for withdrawal gains FIRST, so this harvest
+        # targets precisely the slice most likely to be bequeathed and stepped up — for a CA
+        # resident the original unconditional harvest paid ~9.3% state tax for a federal
+        # benefit that may never arrive.
+        #
+        #   harvest $1 of gain now -> cost = s          (state marginal rate on LTCG)
+        #   do nothing             -> a fraction f is sold during life at (fed + s)
+        # so harvesting pays only while  f * (fed + s) > s.
+        # Anything other than the two explicit opt-outs falls back to the state-aware
+        # default: a typo in a saved scenario must not silently restore the unconditional
+        # harvest (the behaviour this mode exists to correct).
+        _harvest_mode = assumptions.get("gain_harvest_mode", "state_aware")
+        if _harvest_mode not in {"always", "never", "state_aware"}:
+            _harvest_mode = "state_aware"
+        if _harvest_mode == "never":
+            ltcg_headroom = 0.0
+        elif _harvest_mode == "state_aware" and ltcg_headroom > 0 and _taxable_bal > 0:
+            _s_rate = _state_ltcg_marginal_rate(
+                state, state_rate, ordinary_income + ss_taxable, ltcg_income,
+                current_fs, bracket_factor)
+            if _s_rate > 0:
+                _fed_future = assumptions.get("future_ltcg_rate", 0.15)
+                _years_left = max(1, life_expectancy - age)
+                # Fraction of the taxable sleeve expected to be liquidated during life:
+                # this year's draw on taxable accounts, run out over the remaining horizon.
+                _life_frac = min(1.0, (_from_taxable_est * _years_left) / max(1.0, _taxable_bal))
+                if _life_frac * (_fed_future + _s_rate) <= _s_rate:
+                    ltcg_headroom = 0.0
+                    harvest_skipped_years += 1
+                    if harvest_skipped_years == 1:
+                        warnings.append({
+                            "age": age,
+                            "type": "harvest_skipped",
+                            "message": (
+                                f"Age {age}: skipped 0%-bracket gain harvesting — state tax on the "
+                                f"harvest ({_s_rate:.1%}) exceeds the expected federal benefit "
+                                f"(only ~{_life_frac:.0%} of this taxable sleeve is projected to be "
+                                f"sold during life; the rest receives a stepped-up basis at death). "
+                                f"Set gain_harvest_mode='always' to harvest regardless."
+                            ),
+                        })
 
         harvest_total = 0.0
         harvest_ltcg = 0.0
@@ -714,9 +904,10 @@ def simulate_retirement(
                 num_medicare=num_medicare,
                 state_rate=state_rate,
                 bracket_factor=bracket_factor,
-                ss_taxable=ss_taxable,
                 aca_enabled=aca_enabled,
                 aca_household=aca_household,
+                irmaa_magi=_irmaa_magi,
+                plan_year=plan_year,
             )
         else:
             # total_spending_need already includes conv_tax_estimate (added after Step 3).
@@ -795,14 +986,16 @@ def simulate_retirement(
         else:
             # tax_efficient (default): fill traditional to top of 22% bracket, then Roth,
             # then overflow back to traditional if still short.
-            std_ded = STANDARD_DEDUCTION[current_fs] * bracket_factor
+            std_ded = standard_deduction_for(current_fs, age, spouse_age, bracket_factor)
             traditional_ceiling = BRACKET_CEILINGS[current_fs].get(0.22, 1e9) * bracket_factor + std_ded
 
             # 5b. Traditional up to 22% ceiling
             for a in sorted([a for a in accts if a["type"] in TRADITIONAL_TYPES], key=lambda x: -x["balance"]):
                 if remaining_need <= 0:
                     break
-                trad_headroom = max(0.0, traditional_ceiling - ordinary_income)
+                # Taxable SS occupies the same bracket room, so it belongs in the headroom.
+                trad_headroom = max(0.0, traditional_ceiling - ordinary_income
+                                    - _taxable_ss(ordinary_income, ltcg_income, total_ss, current_fs))
                 w_amount = min(remaining_need, trad_headroom)
                 w, oi, lg = _withdraw_from(a, w_amount)
                 ordinary_income += oi
@@ -851,12 +1044,20 @@ def simulate_retirement(
         if not fixed_net_mode:
             surplus_reinvested = max(0.0, total_cash_received - total_spending_need)
             if surplus_reinvested > 0:
-                for a in accts:
-                    if a["type"] in {"taxable", "bank"}:
-                        a["balance"] += surplus_reinvested
-                        if a["type"] == "taxable":
-                            a["basis"] = a.get("basis", 0.0) + surplus_reinvested
-                        break
+                _dest, _placed = _reinvest_surplus(accts, surplus_reinvested, ret_return)
+                if _dest is None:
+                    # Nothing in the plan can hold cash. Treat the excess as consumed rather
+                    # than silently deleting it, so the cash-flow identity still balances.
+                    warnings.append({
+                        "age": age,
+                        "type": "surplus_unplaceable",
+                        "message": (
+                            f"Age {age}: ${surplus_reinvested:,.0f} of surplus income could not be "
+                            f"reinvested — this plan has no taxable brokerage or bank account to "
+                            f"hold it. Add one to model the excess being saved."
+                        ),
+                    })
+                    surplus_reinvested = 0.0
                 if surplus_reinvested > total_spending_need * 0.1:
                     warnings.append({
                         "age": age,
@@ -867,6 +1068,12 @@ def simulate_retirement(
             surplus_reinvested = 0.0  # computed after Step 6 taxes
 
         # --- Step 6: IRMAA + NIIT ---
+        # Final SS taxability, now that the complete year's AGI is known — conversions,
+        # harvested and rebalanced gains, and every withdrawal included. Only now is the
+        # taxable portion folded into ordinary income.
+        ss_taxable = _taxable_ss(ordinary_income, ltcg_income, total_ss, current_fs)
+        ordinary_income += ss_taxable
+
         # NII = ordinary dividends + LTCG income (qualified divs + gains) + passive rental.
         # Excludes: RMDs, traditional withdrawals, SS — those are ordinary income but not NII.
         nii = inv_ordinary + ltcg_income + rental_income
@@ -884,8 +1091,11 @@ def simulate_retirement(
             net_investment_income=nii,
             ss_taxable_amount=ss_taxable,
             bracket_factor=bracket_factor,
+            irmaa_magi=_irmaa_magi,
+            plan_year=plan_year,
         )
         lifetime_taxes += taxes["total"]
+        magi_history.append(taxes["magi"])
 
         # --- ACA premium tax credit (pre-65 marketplace coverage) ---
         # hc_cost is the gross premium; the subsidy reduces the retiree's net cost. Whether
@@ -963,12 +1173,18 @@ def simulate_retirement(
         if fixed_net_mode:
             surplus_reinvested = max(0.0, total_cash_received - taxes["total"] - hc_cost_net - net_target_this_year)
             if surplus_reinvested > 0:
-                for a in accts:
-                    if a["type"] in {"taxable", "bank"}:
-                        a["balance"] += surplus_reinvested
-                        if a["type"] == "taxable":
-                            a["basis"] = a.get("basis", 0.0) + surplus_reinvested
-                        break
+                _dest, _placed = _reinvest_surplus(accts, surplus_reinvested, ret_return)
+                if _dest is None:
+                    warnings.append({
+                        "age": age,
+                        "type": "surplus_unplaceable",
+                        "message": (
+                            f"Age {age}: ${surplus_reinvested:,.0f} of surplus income could not be "
+                            f"reinvested — this plan has no taxable brokerage or bank account to "
+                            f"hold it. Add one to model the excess being saved."
+                        ),
+                    })
+                    surplus_reinvested = 0.0
                 if surplus_reinvested > net_target_this_year * 0.1:
                     warnings.append({
                         "age": age,
@@ -988,6 +1204,13 @@ def simulate_retirement(
                     a["balance"] *= (1 + a.get("return_rate", 0.05))
                 else:
                     a["balance"] *= (1 + ret_return)
+
+        # Cumulative inflation factor FOR THE YEAR JUST SIMULATED (1.0 in the first
+        # simulated year), captured before the advance below. Reported so callers can
+        # deflate nominal figures to start-of-plan dollars using the path actually
+        # realized — which matters under a stochastic inflation sequence, where
+        # (1 + inflation) ** years is wrong.
+        cum_inflation = _gk_cum_infl_factor
 
         spending_target *= (1 + infl_this_year)
         # SS COLA — benefits grow roughly with CPI each year, matching the inflation assumption.
@@ -1014,10 +1237,25 @@ def simulate_retirement(
         # success even though it could not pay a $240k spend. Detect the real shortfall
         # instead. (This also avoids the inverse error of flagging an income-sustained plan
         # — SS/rental covering spending at a $0 balance — as failed.)
+        # Measured in DOLLARS, not just as a flag: the optimizer's needs-constrained
+        # objective ranks infeasible plans by how badly they miss, and a plan that falls
+        # $2k/yr short is categorically different from one that falls $80k/yr short even
+        # though both set portfolio_depleted_age.
         if use_net_gross_up:
-            spending_shortfall = actual_after_tax_net < net_target_this_year - 1.0
+            shortfall_amount = max(0.0, net_target_this_year - actual_after_tax_net)
         else:
-            spending_shortfall = remaining_need > 1.0
+            shortfall_amount = max(0.0, remaining_need)
+        # ONE definition of "short", used by the column, the summary aggregate, the
+        # optimizer's needs test and its shortfall price alike: above the fixed-net binary
+        # search's own $1 convergence tolerance. Reporting the sub-dollar residual as a
+        # shortfall would make a fully solved plan look marginally infeasible and charge
+        # the needs-constrained objective its 25x shortfall price on pure solver noise.
+        spending_shortfall = shortfall_amount > 1.0
+        if spending_shortfall:
+            lifetime_spending_shortfall += shortfall_amount
+            years_with_shortfall += 1
+        else:
+            shortfall_amount = 0.0
         if spending_shortfall and portfolio_depleted_age is None:
             portfolio_depleted_age = age
             warnings.append({
@@ -1052,6 +1290,8 @@ def simulate_retirement(
             "spending_target": total_spending_need,
             "net_spending_target": net_target_this_year,
             "actual_after_tax_net": actual_after_tax_net,
+            "spending_shortfall": shortfall_amount,
+            "cum_inflation": cum_inflation,
             "spending_override_active": age in spending_overrides,
             "ss_income": total_ss,
             "rental_income": rental_income,
@@ -1069,6 +1309,8 @@ def simulate_retirement(
             "ltcg_income": ltcg_income,
             "rebalance_ltcg": rebalance_ltcg,
             "magi": taxes["magi"],
+            "irmaa_magi": taxes["irmaa_magi"],
+            "std_deduction": taxes["std_deduction"],
             "federal_ordinary_tax": taxes["federal_ordinary"],
             "federal_ltcg_tax": taxes["federal_ltcg"],
             "federal_niit": taxes["federal_niit"],
@@ -1108,6 +1350,9 @@ def simulate_retirement(
         "gk_raises": _gk_raises,
         "gk_floor_clamps": _gk_floor_clamps,
         "gk_min_real_ratio": _gk_min_real_ratio,
+        "harvest_skipped_years": harvest_skipped_years,
+        "lifetime_spending_shortfall": lifetime_spending_shortfall,
+        "years_with_shortfall": years_with_shortfall,
     }
 
     return df, summary

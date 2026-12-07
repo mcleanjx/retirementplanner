@@ -44,11 +44,17 @@ LTCG_BRACKETS = {
 }
 
 # Net Investment Income Tax
+# IRC Sec. 1411(b) fixes these thresholds in statute with NO inflation indexing — unlike the
+# ordinary/LTCG brackets and the IRMAA tiers, they do not move. They must therefore NOT be
+# scaled by bracket_factor: doing so understates NIIT by a growing margin (at 2.5% bracket
+# inflation the MFJ threshold would reach $524k by year 30 instead of staying at $250k),
+# which silently flatters every long-horizon plan and makes Roth conversions look cheaper.
 NIIT_RATE = 0.038
 NIIT_THRESHOLD = {
     "single": 200000,
     "married_filing_jointly": 250000,
 }
+NIIT_THRESHOLD_INDEXED = False  # documents the statute; see calculate_year_taxes()
 
 # IRMAA 2026 — monthly surcharges per person (Part B + Part D)
 # (magi_upper_mfj, magi_upper_single, monthly_part_b_surcharge, monthly_part_d_surcharge)
@@ -89,6 +95,35 @@ ACA_APPLICABLE_PCT = [
     (3.00, 0.0983),
     (4.00, 0.0983),
 ]
+
+# --- Age-65+ additional standard deduction (IRC Sec. 63(f)) ---
+# Permanent, inflation-indexed, per qualifying individual age 65 or older. A MFJ couple
+# with both spouses 65+ gets twice the married amount. Retirees are the entire user base
+# of this model, so omitting it overstated federal tax in every post-65 year.
+ADDITIONAL_STD_DEDUCTION_65 = {
+    "single": 2050,
+    "married_filing_jointly": 1650,  # PER qualifying spouse
+}
+
+# --- OBBB "senior bonus" deduction (IRC Sec. 151(d)(5), temporary) ---
+# $6,000 per individual age 65+, available for tax years 2025-2028 only, phased out at 6%
+# of MAGI above the threshold. Expires after SENIOR_DEDUCTION_LAST_YEAR, so in a 2026-anchored
+# plan it applies to the first three years and then vanishes — modeled explicitly rather
+# than assumed permanent.
+SENIOR_DEDUCTION_AMOUNT = 6000          # per qualifying individual age 65+
+SENIOR_DEDUCTION_PHASEOUT_START = {
+    "single": 75000,
+    "married_filing_jointly": 150000,
+}
+SENIOR_DEDUCTION_PHASEOUT_RATE = 0.06   # deduction lost per dollar of MAGI over the start
+SENIOR_DEDUCTION_LAST_YEAR = 2028       # sunsets after this tax year
+
+# --- IRMAA MAGI lookback ---
+# Medicare sets each year's Part B/D surcharge from the MAGI on the tax return filed two
+# years earlier. Using the CURRENT year's MAGI (as this model originally did) lets a Roth
+# conversion in the pre-Medicare gap years escape its IRMAA consequence entirely, which is
+# precisely the window the optimizers exploit.
+IRMAA_LOOKBACK_YEARS = 2
 
 # RMD uniform lifetime table: age -> distribution period divisor
 RMD_TABLE = {

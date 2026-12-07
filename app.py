@@ -14,7 +14,7 @@ import optimizer_v2 as _opt_v2
 from scenarios import list_scenarios, save_scenario, save_mc_summary, load_scenario, delete_scenario, load_tracking, save_tracking, get_last_used_scenario, set_last_used_scenario, validate_scenario_name
 from constants import CONTRIBUTION_LIMITS
 
-__version__ = "2.0.1"
+__version__ = "2.3.0"
 
 st.set_page_config(page_title=f"Retirement Planner v{__version__}", layout="wide")
 
@@ -65,6 +65,14 @@ DEFAULT_ASSUMPTIONS = {
     "spending_mode": "swr",
     "annual_spending_target": 80000.0,
     "withdrawal_strategy": "tax_efficient",
+    # Harvest 0%-bracket gains only when the federal saving beats the state tax paid now
+    # (anything held until death gets a stepped-up basis). "always" / "never" also valid.
+    "gain_harvest_mode": "state_aware",
+    # Monte Carlo reads retirement_return_rate as a compound (CAGR) expectation, matching
+    # what simulate_retirement does with it. "arithmetic" restores the legacy reading.
+    "return_rate_convention": "geometric",
+    # Accumulation-phase tax drag is displayed but not deducted (spec default).
+    "deduct_accumulation_tax_drag": False,
 }
 
 DEFAULT_ACCOUNTS = [
@@ -394,12 +402,17 @@ def sidebar_assumptions():
             float(round(_pct(a.get("bracket_inflation_rate", 0.025)), 1)),
             0.1,
         ))
-        st.caption("Annual rate at which bracket thresholds, standard deduction, NIIT/IRMAA limits, and state brackets grow. SS taxability thresholds are not indexed — bracket creep on SS is intentional.")
+        st.caption("Annual rate at which bracket thresholds, standard deduction, IRMAA limits, and state brackets grow. SS taxability thresholds and the NIIT thresholds are not indexed — both are frozen in statute, so bracket creep onto them is real and intentional.")
         a["retirement_return_rate"] = _dec(st.number_input("Retirement Return Rate — capital appreciation (%)", 0.0, 15.0, _pct(a["retirement_return_rate"]), 0.1))
         st.caption(
-            "Applied to accounts set to 'use global rate'. "
-            "Default 6.5% reflects Shiller historical real equity total return of ~7.1–7.3% (1871–2025) less ~0.5–1% for a blended stock/bond portfolio. "
-            "If your portfolio pays meaningful dividends, reduce this by the yield (e.g. use 5.0% if total return is 6.5% and dividend yield is 1.5%). "
+            "Applied to accounts set to 'use global rate'. **Capital appreciation only** — the "
+            "qualified-dividend and ordinary-income yields you set per account are added on top of "
+            "this and compound, so a taxable account's realized return is exactly this rate plus its "
+            "yields (the Accounts tab prints the sum as *Total Return*). Enter this rate NET of "
+            "yield: if you expect 6.5% total and your funds yield 1.5%, enter 5.0%. "
+            "The 6.5% default is itself derived from a *total* return (Shiller real equity ~7.1–7.3%, "
+            "1871–2025, less ~0.5–1% for a blended stock/bond portfolio), so leaving it at 6.5% "
+            "alongside the default 1.5% / 0.5% brokerage yields models an 8.5% total return on that sleeve. "
             "Note: as of early 2026, U.S. equity valuations (Shiller CAPE) are historically elevated, "
             "which has tended to precede below-average forward returns — you may want a more conservative rate."
         )
@@ -434,6 +447,53 @@ def sidebar_assumptions():
             "**Tax-Efficient**: fills traditional brackets to 22% before drawing Roth — minimizes current-year taxes. "
             "**Roth Preservation**: drains traditional accounts first, letting Roth grow tax-free longer — higher taxes now, lower RMDs later."
         )
+
+        st.markdown("**Capital Gains Harvesting**")
+        _harvest_opts = ["state_aware", "always", "never"]
+        _harvest_labels = {
+            "state_aware": "State-aware (default)",
+            "always": "Always fill the 0% bracket",
+            "never": "Never harvest",
+        }
+        a["gain_harvest_mode"] = st.radio(
+            "Harvest gains inside the 0% federal LTCG bracket?",
+            _harvest_opts,
+            format_func=lambda x: _harvest_labels[x],
+            index=_harvest_opts.index(a.get("gain_harvest_mode", "state_aware")),
+        )
+        st.caption(
+            "Realizing gains at 0% federal is only free in a state that does not tax them, and "
+            "only pays off on shares you actually sell during life — anything still held at death "
+            "gets a stepped-up basis and is never taxed. **State-aware** harvests only when the "
+            "expected federal saving beats the state tax you would pay now. **Always** fills the "
+            "bracket regardless (the prior behaviour)."
+        )
+
+        with st.expander("Advanced modelling conventions"):
+            _conv_opts = ["geometric", "arithmetic"]
+            a["return_rate_convention"] = st.radio(
+                "Monte Carlo reads your return rate as",
+                _conv_opts,
+                format_func=lambda x: ("Compound / CAGR (default — matches the Retirement tab)"
+                                       if x == "geometric" else "Arithmetic average (legacy)"),
+                index=_conv_opts.index(a.get("return_rate_convention", "geometric")),
+            )
+            st.caption(
+                "The Retirement tab compounds your rate directly, so it is a CAGR. Reading the same "
+                "number as an arithmetic average makes the median Monte Carlo trial compound about "
+                "half the variance lower — roughly 17% below the deterministic baseline it is drawn "
+                "against over 30 years. 'Compound' keeps the two engines consistent."
+            )
+            a["deduct_accumulation_tax_drag"] = st.checkbox(
+                "Deduct accumulation-phase tax drag from balances",
+                value=bool(a.get("deduct_accumulation_tax_drag", False)),
+            )
+            st.caption(
+                "Tax on dividends and interest in taxable accounts before retirement. By default "
+                "this is shown as a cost but paid from salary, leaving balances untouched. Tick this "
+                "if the drag should come out of the accounts instead — over a long accumulation it "
+                "compounds into a materially smaller starting portfolio."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1140,9 +1200,39 @@ def main():
             st.plotly_chart(_charts.chart_accumulation(acc_df), width='stretch')
             st.plotly_chart(_charts.chart_composition_at_retirement(accounts_at_retirement), width='stretch')
 
-            if acc_df["tax_drag"].sum() > 0:
-                total_drag = acc_df.groupby("age")["tax_drag"].sum().sum()
-                st.info(f"📊 Estimated tax drag on taxable accounts during accumulation: ${total_drag:,.0f} total.")
+            # Only the years that are actually simulated: the retirement_age row is a
+            # hand-off snapshot, so its income is neither taxed nor reinvested here (the
+            # retirement engine computes that year itself).
+            _acc_yrs = acc_df[acc_df["age"] < profile["retirement_age"]]
+            _income = float(_acc_yrs["passive_income"].sum())
+            _drag = float(_acc_yrs["tax_drag"].sum())
+            _reinv = float(_acc_yrs["income_reinvested"].sum()) if "income_reinvested" in _acc_yrs else 0.0
+            if _income > 0:
+                _deducted = bool(assumptions.get("deduct_accumulation_tax_drag", False))
+                _unplaced = _income - _reinv - (_drag if _deducted else 0.0)
+                _msg = (
+                    f"📊 Dividends, interest and net rent during accumulation: "
+                    f"**${_income:,.0f}**, taxed **${_drag:,.0f}**. "
+                    f"**${_reinv:,.0f}** reinvested into the balances above"
+                )
+                if _deducted:
+                    _msg += (
+                        " — net of that tax, which is paid out of the income rather than "
+                        "from salary."
+                    )
+                else:
+                    _msg += (
+                        " (the gross distribution). The tax is paid from salary, so it does not "
+                        "reduce the balances — enable *Deduct accumulation-phase tax drag* under "
+                        "Assumptions → Advanced modelling conventions to pay it out of the income instead."
+                    )
+                st.info(_msg)
+                if _unplaced > 1.0:
+                    st.warning(
+                        f"⚠️ ${_unplaced:,.0f} of rental income could not be reinvested — this plan has no "
+                        f"taxable brokerage or bank account to hold it, so it sits idle instead of "
+                        f"compounding. Add a cash or brokerage account to put it to work."
+                    )
 
     with tab2:
         _kpi_bar()
@@ -1413,13 +1503,14 @@ def main():
         st.subheader("Record Actual Balances")
         col_age, col_note = st.columns([1, 2])
         with col_age:
-            if st.session_state.get("ci_age", profile["current_age"]) < profile["current_age"]:
+            if "ci_age" not in st.session_state:
+                st.session_state["ci_age"] = profile["current_age"]
+            elif st.session_state["ci_age"] < profile["current_age"]:
                 st.session_state["ci_age"] = profile["current_age"]
             ci_age = st.number_input(
                 "Your Age at Check-in",
                 min_value=profile["current_age"],
                 max_value=profile["life_expectancy"],
-                value=profile["current_age"],
                 key="ci_age",
             )
         with col_note:
@@ -2140,6 +2231,24 @@ def main():
         )
         use_v2 = opt_version.startswith("v2")
 
+        # --- What is being maximized ---
+        opt_obj_label = st.radio(
+            "What should the optimizer maximize?",
+            options=[
+                "Maximum wealth, spending needs met",
+                "Balanced — trade spending against legacy",
+            ],
+            index=0, key="opt_objective", horizontal=True,
+            help="**Maximum wealth** treats your spending need as a requirement, not a dial: every candidate "
+                 "strategy must fund it each year, and among those that do, the winner is the one that ends "
+                 "with the most tax-adjusted wealth. Unmet spending is priced far above legacy, so the search "
+                 "will not starve you to leave a bigger estate. "
+                 "**Balanced** adds lifetime after-tax spending to a weighted share of final wealth, so it will "
+                 "actively give up estate value to raise spending. Choose it when you are asking *how much can "
+                 "this plan support?* rather than *how much can I accumulate while funding what I need?*",
+        )
+        opt_objective = "max_wealth" if opt_obj_label.startswith("Maximum wealth") else "balanced"
+
         # --- Controls ---
         opt_c1, opt_c2, opt_c3 = st.columns([2, 2, 2])
         with opt_c1:
@@ -2148,10 +2257,18 @@ def main():
                 help="Number of random strategy combinations to evaluate. More = better results but slower.",
             ))
         with opt_c2:
-            opt_legacy = st.slider(
-                "Legacy Weight (%)", min_value=0, max_value=50, value=20, step=5, key="opt_legacy",
-                help="How much to credit remaining portfolio at end of life. 0% = ignore legacy, 50% = weight it heavily.",
-            ) / 100.0
+            if opt_objective == "max_wealth":
+                opt_legacy = 0.0
+                st.markdown("**Legacy Weight**")
+                st.caption(
+                    "Not used in this mode — final wealth *is* the objective, and scaling it by a "
+                    "weight cannot change which strategy wins."
+                )
+            else:
+                opt_legacy = st.slider(
+                    "Legacy Weight (%)", min_value=0, max_value=50, value=20, step=5, key="opt_legacy",
+                    help="How much to credit remaining portfolio at end of life. 0% = ignore legacy, 50% = weight it heavily.",
+                ) / 100.0
         with opt_c3:
             opt_seed = int(st.number_input(
                 "Random Seed", min_value=1, max_value=9999, value=42, step=1, key="opt_seed",
@@ -2224,6 +2341,7 @@ def main():
                     n_iterations=opt_n,
                     legacy_weight=opt_legacy,
                     seed=opt_seed,
+                    objective=opt_objective,
                 )
                 if use_v2:
                     _opt_run_result = _opt_v2.run_optimizer_v2(**_opt_kwargs)
@@ -2233,6 +2351,9 @@ def main():
                     _opt_kwargs["conversion_objective"] = opt_conv_objective
                     _opt_run_result = _opt.run_optimizer(**_opt_kwargs)
                 _opt_run_result["_version"] = "v2" if use_v2 else "v1"
+                # Stash the weight the run actually used: the controls can be changed
+                # without re-running, and the results block must describe the stored run.
+                _opt_run_result["_legacy_weight"] = opt_legacy
             st.session_state["opt_result"] = _opt_run_result
 
         opt_result = st.session_state.get("opt_result")
@@ -2353,6 +2474,118 @@ def main():
                 ],
             }
             st.dataframe(pd.DataFrame(comparison_data), width='stretch', hide_index=True)
+
+            # --- Spending needs vs. what the plan delivered ---
+            # "Maximum wealth GIVEN spending needs" is only half an answer without the
+            # constraint it respected, so the need is always shown next to the strategy.
+            _needs = best.get("needs") or {}
+            _base_needs = base.get("needs") or {}
+            if _needs.get("years"):
+                st.markdown("**Spending Needs vs. Funding**")
+                _basis = _needs.get("basis")
+                if _basis == "after_tax":
+                    _basis_note = (
+                        "Your need is read as **after-tax spending money** — what lands in your pocket "
+                        "once taxes and healthcare premiums are paid."
+                    )
+                elif _basis == "gross_draw":
+                    _basis_note = (
+                        "Spending mode is **SWR**, so the need is the **gross portfolio draw** (the 4%-rule "
+                        "convention is before tax). Switch to Fixed Net spending to state a need in "
+                        "take-home dollars."
+                    )
+                else:
+                    _basis_note = (
+                        "⚠️ Mixed basis: some years state the need after tax (spending overrides) and others "
+                        "as a gross SWR draw, so the lifetime totals add pre-tax and after-tax dollars together. "
+                        "Read the per-year table rather than the lifetime figure."
+                    )
+                _rb = _needs.get("real_base_age")
+                st.caption(
+                    _basis_note
+                    + (f" *Real* figures are in age-{_rb} dollars"
+                       if _rb is not None else " *Real* figures")
+                    + " — deflated by the plan's own realized inflation path, so the first-year "
+                      "real need reads back as the spending target you entered."
+                )
+                _nf = _needs.get("funding", {})
+                _no = _needs.get("overhead", {})
+                _needs_rows = [
+                    ("Annual need, first year (real)", f"${_needs['need_first_year_real']:,.0f}"),
+                    ("Annual need, final year (real)", f"${_needs['need_last_year_real']:,.0f}"),
+                    ("Annual need, final year (nominal)", f"${_needs['need_last_year']:,.0f}"),
+                    ("Lifetime need (nominal)", f"${_needs['lifetime_need']:,.0f}"),
+                    ("Lifetime need funded", f"${_needs['lifetime_funded']:,.0f}"),
+                    ("Needs met every year?",
+                     "Yes" if _needs["needs_met"] else
+                     f"No — {_needs['years_short']} year(s) short from age {_needs['first_short_age']}"),
+                    ("Coverage of stated need", f"{_needs['coverage_ratio']:.1%}"),
+                ]
+                if not _needs["needs_met"]:
+                    _needs_rows += [
+                        ("Lifetime shortfall", f"${_needs['lifetime_shortfall']:,.0f}"),
+                        ("Worst single year",
+                         f"${_needs['worst_year_shortfall']:,.0f} at age {_needs['worst_year_age']}"),
+                    ]
+                _needs_rows += [
+                    ("Wealth accumulated on top (real)", f"${_needs['terminal_wealth_real']:,.0f}"),
+                    ("— as years of final-year need", f"{_needs['wealth_to_need_years']:.1f} ×"),
+                ]
+                st.dataframe(
+                    pd.DataFrame(_needs_rows, columns=["Spending need", "Optimized plan"]),
+                    width='stretch', hide_index=True,
+                )
+
+                if _needs["needs_met"]:
+                    _gain = _needs["terminal_wealth"] - (_base_needs.get("terminal_wealth") or 0.0)
+                    st.success(
+                        f"✅ The optimized strategy funds your spending need in **every one of "
+                        f"{_needs['years']} years** and still ends with "
+                        f"**${_needs['terminal_wealth']:,.0f}** of tax-adjusted wealth"
+                        + (f" — **${_gain:+,.0f}** versus your current settings." if abs(_gain) > 1 else ".")
+                    )
+                else:
+                    st.error(
+                        f"⚠️ No strategy tested could fund your stated need for the whole plan — it first "
+                        f"falls short at age **{_needs['first_short_age']}**, missing "
+                        f"**${_needs['lifetime_shortfall']:,.0f}** in total. The optimizer picked the plan "
+                        "with the smallest shortfall, but strategy cannot close a gap this size: the levers "
+                        "are a lower spending target, a later retirement age, or more savings."
+                    )
+
+                # Where the money to fund the need actually comes from. This reconciles
+                # exactly: inflows − taxes − healthcare − reinvested surplus = need funded.
+                _in_rows = [
+                    ("Social Security", _nf.get("social_security", 0.0)),
+                    ("Rental income", _nf.get("rental", 0.0)),
+                    ("Dividends & interest", _nf.get("investment_income", 0.0)),
+                    ("RMDs (forced)", _nf.get("rmd", 0.0)),
+                    ("Taxable withdrawals", _nf.get("taxable_withdrawal", 0.0)),
+                    ("Traditional withdrawals", _nf.get("traditional_withdrawal", 0.0)),
+                    ("Roth withdrawals", _nf.get("roth_withdrawal", 0.0)),
+                    ("Cash / bank withdrawals", _nf.get("bank_withdrawal", 0.0)),
+                ]
+                _inflow = sum(v for _, v in _in_rows)
+                _out_rows = [
+                    ("Less: taxes", -_no.get("taxes", 0.0)),
+                    ("Less: healthcare", -_no.get("healthcare", 0.0)),
+                    ("Less: surplus reinvested", -_no.get("surplus_reinvested", 0.0)),
+                ]
+                with st.expander("Where the money comes from (lifetime, nominal)"):
+                    _fund_df = pd.DataFrame(
+                        [(k, f"${v:,.0f}", f"{v / _inflow:.1%}" if _inflow > 0 and v >= 0 else "—")
+                         for k, v in _in_rows]
+                        + [("**Total inflow**", f"${_inflow:,.0f}", "100.0%")]
+                        + [(k, f"${v:,.0f}", "—") for k, v in _out_rows]
+                        + [("**Spending need funded**",
+                            f"${_inflow + sum(v for _, v in _out_rows):,.0f}", "—")],
+                        columns=["Source", "Lifetime amount", "Share of inflow"],
+                    )
+                    st.dataframe(_fund_df, width='stretch', hide_index=True)
+                    st.caption(
+                        "Every dollar is accounted for: total inflow less taxes, healthcare and any "
+                        "reinvested surplus equals the spending need the plan actually funded."
+                    )
 
             # --- End-of-plan portfolio by tax treatment (Roth-conversion payoff) ---
             _b_free, _b_pre, _b_pre_at, _b_other = _tax_buckets(base_summary, base_df)
@@ -2697,10 +2930,10 @@ def main():
             base_s = base["score"]
             if len(all_scores) > 1 and base_s not in (None, float("-inf")):
                 # Re-express the abstract optimizer score as dollars BETTER or WORSE than the
-                # user's current plan (baseline = 0). The score is already a blended after-tax
-                # dollar figure (lifetime spending − 30%×taxes + legacy weight × legacy), so the
-                # difference vs. baseline reads as "this strategy is worth ~$X more/less than what
-                # you have now."
+                # user's current plan (baseline = 0). The score is already an after-tax dollar
+                # figure — terminal tax-adjusted wealth in max_wealth mode, or lifetime spending
+                # plus legacy_weight × legacy in balanced mode — so the difference vs. baseline
+                # reads as "this strategy is worth ~$X more/less than what you have now."
                 deltas = [s - base_s for s in all_scores if s != float("-inf")]
                 best_delta = best["score"] - base_s
                 n_better = sum(1 for d in deltas if d > 0)
@@ -2727,12 +2960,24 @@ def main():
                 )
                 score_fig.update_xaxes(tickprefix="$", tickformat=".2s")
                 st.plotly_chart(score_fig, width='stretch')
+                # Read the objective off the stored RESULT, not the live radio: the radio may
+                # have been changed since the run without re-running the optimizer.
+                if opt_result.get("objective", "balanced") == "max_wealth":
+                    _value_note = (
+                        "“Value” here is **tax-adjusted wealth left at the end of the plan**, with unmet "
+                        "spending priced at 25× — so a strategy to the right accumulates more while still "
+                        "funding what you need."
+                    )
+                else:
+                    _value_note = (
+                        "“Value” blends lifetime after-tax spending with money left at the end — specifically "
+                        f"lifetime after-tax income + {opt_result.get('_legacy_weight', 0.20):.0%} "
+                        "of tax-adjusted final legacy — so a "
+                        "strategy to the right delivers more of that combined after-tax benefit."
+                    )
                 st.caption(
                     f"**{n_better:,} of {len(deltas):,}** tested strategies beat your current plan; the best found is "
-                    f"worth about **${best_delta:,.0f} more** than what you have now. "
-                    "“Value” blends lifetime after-tax spending, taxes paid, and tax-adjusted money left at the end — "
-                    f"specifically lifetime after-tax income − 30% of taxes + {opt_legacy:.0%} of final legacy — so a "
-                    "strategy to the right delivers more of that combined after-tax benefit than your current settings."
+                    f"worth about **${best_delta:,.0f} more** than what you have now. " + _value_note
                 )
 
 

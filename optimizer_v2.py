@@ -38,9 +38,12 @@ import pandas as pd
 
 from withdrawals import simulate_retirement
 from constants import RMD_START_AGE, SS_FULL_RETIREMENT_AGE
+from taxes import calculate_ss_taxable_amount
 from optimizer import (
     _owner_min_conv_age,
     _score,
+    _attach_needs,
+    OBJECTIVES,
     _describe_strategy,
     TRADITIONAL_TYPES,
     ROTH_TYPES,
@@ -107,6 +110,16 @@ ACA_CLIFF_SINGLE = 62_700   # ~400% FPL, household of 1
 # Income estimation helpers
 # ---------------------------------------------------------------------------
 
+def _bracket_factor_at(profile: dict, assumptions: dict, at_age: int) -> float:
+    """Cumulative bracket-inflation multiplier from today to `at_age`.
+
+    Mirrors withdrawals.simulate_retirement's `bracket_factor` so threshold constants
+    compared against inflated income estimates are scaled the same way.
+    """
+    rate = assumptions.get("bracket_inflation_rate", 0.025)
+    return (1.0 + rate) ** max(0, at_age - profile.get("current_age", at_age))
+
+
 def _estimate_nonconv_income(
     profile: dict,
     accounts: list,
@@ -114,12 +127,21 @@ def _estimate_nonconv_income(
     at_age: int,
     ss_start_override: Optional[int] = None,
     spouse_ss_start_override: Optional[int] = None,
+    ss_in_magi: str = "full",
 ) -> float:
     """
     Estimate non-Roth-conversion MAGI at `at_age`.
 
-    Includes: Social Security (100% counts for ACA/IRMAA MAGI),
-    taxable investment income (dividends/interest), and rental income.
+    Includes: Social Security, taxable investment income (dividends/interest), and rental
+    income.
+
+    `ss_in_magi` selects which MAGI definition to build, because the two cliffs do not
+    use the same one:
+      * "full"    — ACA MAGI counts the GROSS benefit, taxable or not (IRC Sec. 36B(d)(2)).
+      * "taxable" — IRMAA MAGI is AGI plus tax-exempt interest, and AGI contains only the
+                    taxable portion of the benefit. Counting the gross benefit here (as this
+                    function previously did for both callers) overstates IRMAA MAGI and so
+                    understates conversion headroom, making the optimizer needlessly timid.
     Excludes: Roth conversions (those are what we are trying to limit),
     Traditional withdrawals, and RMDs (this is called for pre-RMD ages).
 
@@ -166,7 +188,14 @@ def _estimate_nonconv_income(
         if a.get("type") == "rental_property"
     )
 
-    return primary_ss + spouse_ss + inv_income + rental
+    total_ss = primary_ss + spouse_ss
+    other_income = inv_income + rental
+    if ss_in_magi == "taxable":
+        counted_ss = calculate_ss_taxable_amount(
+            other_income + 0.5 * total_ss, total_ss, filing)
+    else:
+        counted_ss = total_ss
+    return counted_ss + other_income
 
 
 def _irmaa_headroom(
@@ -186,7 +215,12 @@ def _irmaa_headroom(
     filing = profile.get("filing_status", "single")
     ceiling = IRMAA_CEILING_MFJ if filing == "married_filing_jointly" else IRMAA_CEILING_SINGLE
     rep_age = max(65, profile.get("retirement_age", 65))
-    income = _estimate_nonconv_income(profile, accounts, assumptions, rep_age, ss_start, spouse_ss_start)
+    # The income estimate is inflated to rep_age, so the ceiling must be too — IRMAA tiers
+    # are CPI-indexed, and comparing a future-dollar income against a nominal 2026 ceiling
+    # shrank the apparent headroom year after year.
+    ceiling *= _bracket_factor_at(profile, assumptions, rep_age)
+    income = _estimate_nonconv_income(profile, accounts, assumptions, rep_age,
+                                      ss_start, spouse_ss_start, ss_in_magi="taxable")
     return max(0.0, ceiling - income)
 
 
@@ -207,7 +241,10 @@ def _aca_headroom(
     filing = profile.get("filing_status", "single")
     cliff = ACA_CLIFF_MFJ if filing == "married_filing_jointly" else ACA_CLIFF_SINGLE
     rep_age = max(profile.get("retirement_age", 62), profile.get("current_age", 62))
-    income = _estimate_nonconv_income(profile, accounts, assumptions, rep_age, ss_start, spouse_ss_start)
+    # FPL (and so the 400% cliff) is indexed; the income estimate is already inflated.
+    cliff *= _bracket_factor_at(profile, assumptions, rep_age)
+    income = _estimate_nonconv_income(profile, accounts, assumptions, rep_age,
+                                      ss_start, spouse_ss_start, ss_in_magi="full")
     return max(0.0, cliff - income)
 
 
@@ -435,6 +472,7 @@ def run_optimizer_v2(
     n_iterations: int = 500,
     legacy_weight: float = 0.20,
     seed: int = 42,
+    objective: str = "balanced",
 ) -> dict:
     """
     Run the v2 strategy optimizer over `n_iterations` random trials.
@@ -447,6 +485,11 @@ def run_optimizer_v2(
         cliff_label         : "irmaa" | "aca" | None
         irmaa_headroom      : float  — estimated conversion room below IRMAA ceiling
         aca_headroom        : float  — estimated conversion room below ACA cliff
+        needs               : dict   — spending need vs. delivered (compute_spending_needs)
+
+    `objective` selects the ranking criterion and is handed straight to optimizer._score:
+    "balanced" (default) trades spending against legacy; "max_wealth" maximizes terminal
+    tax-adjusted wealth subject to funding the stated spending need.
     """
     rng = random.Random(seed)
     spending_overrides = spending_overrides or {}
@@ -470,7 +513,7 @@ def run_optimizer_v2(
             accounts_at_retirement, profile, assumptions,
             roth_conversion_baseline, spending_overrides,
         )
-        base_score = _score(base_df, base_summary, legacy_weight)
+        base_score = _score(base_df, base_summary, legacy_weight, objective)
     except Exception:
         base_df, base_summary, base_score = pd.DataFrame(), {}, float("-inf")
 
@@ -507,7 +550,7 @@ def run_optimizer_v2(
                 accounts_at_retirement, trial_profile, trial_assumptions,
                 rc, spending_overrides,
             )
-            sc = _score(ret_df, sim_summary, legacy_weight)
+            sc = _score(ret_df, sim_summary, legacy_weight, objective)
             n_evaluated += 1
             all_scores.append(sc)
             results.append({
@@ -532,10 +575,11 @@ def run_optimizer_v2(
     best_result = results[0] if results else copy.deepcopy(baseline_result)
     best_result["label"] = "Optimized"
 
-    return {
+    return _attach_needs({
         "baseline_result": baseline_result,
         "best_result": best_result,
         "top_results": results[:10],
         "n_evaluated": n_evaluated,
         "all_scores": all_scores,
-    }
+        "objective": objective if objective in OBJECTIVES else "balanced",
+    }, profile, assumptions)

@@ -49,6 +49,7 @@ def _build_market_returns(
     ret_return: float,
     crash_years: set[int],
     crash_magnitude: float,
+    geometric_means: bool = True,
 ) -> list[dict]:
     """
     Per-simulation-year, per-account normal returns, returned as
@@ -58,6 +59,19 @@ def _build_market_returns(
     """
     bond_pct = 1.0 - stock_pct
     portfolio_vol = stock_pct * volatility + bond_pct * (volatility * 0.30)
+
+    def _arith(mean: float, vol: float) -> float:
+        """Arithmetic mean to draw so that COMPOUNDING the draws returns `mean`.
+
+        The deterministic engine treats the same input as a compound rate
+        (`balance *= (1 + ret_return)` every year), but drawing r ~ N(mean, vol) makes
+        `mean` an ARITHMETIC expectation, whose realized compound growth is lower by
+        roughly vol^2/2. Adding that back keeps the MC fan centred on the deterministic
+        baseline instead of drifting systematically below it. Set
+        assumptions["return_rate_convention"] = "arithmetic" for the original behaviour.
+        """
+        return mean + 0.5 * vol ** 2 if geometric_means else mean
+
     out: list[dict] = []
     for age in ages:
         year: dict = {}
@@ -65,17 +79,19 @@ def _build_market_returns(
             atype = a["type"]
             if atype == "bank":
                 base = a.get("return_rate", 0.04)
-                r = float(rng.normal(base, volatility * 0.10))
+                v = volatility * 0.10
+                r = float(rng.normal(_arith(base, v), v))
             elif atype == "rental_property":
                 base = a.get("return_rate", 0.04)
-                r = float(rng.normal(base, volatility * 0.40))
+                v = volatility * 0.40
+                r = float(rng.normal(_arith(base, v), v))
             else:
                 port_mean = (
                     a.get("return_rate", ret_return)
                     if not a.get("use_global_return_rate", True)
                     else ret_return
                 )
-                r = float(rng.normal(port_mean, portfolio_vol))
+                r = float(rng.normal(_arith(port_mean, portfolio_vol), portfolio_vol))
             r = max(-0.6, r)
             if age in crash_years and atype in CRASH_AFFECTED_TYPES:
                 r = (1.0 + r) * (1.0 - stock_pct * crash_magnitude) - 1.0
@@ -106,6 +122,7 @@ def _mc_single_run(
 
     market_returns = _build_market_returns(
         accts, ages, rng, volatility, stock_pct, ret_return, crash_years, crash_magnitude,
+        assumptions.get("return_rate_convention", "geometric") != "arithmetic",
     )
 
     # Inflation is deterministic in v1 (inflation_sequence=None → assumption rate).

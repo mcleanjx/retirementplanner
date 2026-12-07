@@ -13,6 +13,9 @@ import pytest
 # Helpers & fixtures
 # ---------------------------------------------------------------------------
 
+_MISSING = object()   # sentinel: "key absent" vs "key present but odd"
+
+
 def _trad_account(balance=500_000, name="401k"):
     return {
         "id": "trad1", "name": name, "type": "traditional_401k",
@@ -2074,10 +2077,13 @@ class TestSpecGaps:
             "qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.0,
             "net_annual_rental_income": 0, "withdraw_priority": "normal",
         }
-        # Very low spending so income stays in 0% LTCG bracket; single filer
+        # Very low spending so income stays in 0% LTCG bracket; single filer.
+        # state_tax_rate=0 so the harvest carries no state cost — with a state tax the
+        # default "state_aware" mode correctly declines to harvest gains that would be
+        # stepped up at death (see TestHarvestStateAwareness).
         p = _base_profile(filing_status="single", retirement_age=65, life_expectancy=67,
                           social_security_start_age=999,
-                          current_age=65)
+                          current_age=65, state_tax_rate=0.0)
         a = _base_assumptions(spending_mode="fixed", annual_spending_target=5_000)
         df, _ = simulate_retirement([taxable], p, a)
         # With low ordinary income, the 0% LTCG headroom allows harvesting
@@ -2170,7 +2176,11 @@ class TestSpecGaps:
     def test_rmd_excess_warning_when_rmds_exceed_spending(self):
         from withdrawals import simulate_retirement
         # Large traditional balance → large RMDs that exceed a small spending target
-        accts = [_trad_account(balance=3_000_000, name="BigTrad")]
+        # A bank account is included so the excess has somewhere to be reinvested; without
+        # any taxable/bank account the surplus is unplaceable and the engine says so
+        # instead (see TestSurplusReinvestment).
+        accts = [_trad_account(balance=3_000_000, name="BigTrad"),
+                 _bank_account(balance=10_000, name="Cash")]
         p = _base_profile(
             current_age=73, retirement_age=73, life_expectancy=75,
             social_security_start_age=999,
@@ -3243,10 +3253,19 @@ class TestScenarioInvariants:
     # -----------------------------------------------------------------------
 
     def test_effective_tax_rate_in_bounds(self, scenario_data):
-        """Effective tax rate is between 0% and 60% every year."""
+        """Income-tax burden is between 0% and 60% of income every year.
+
+        IRMAA is excluded from the ratio: it is a flat per-person Medicare premium
+        surcharge, not a rate applied to income, and it is set by the MAGI from two years
+        earlier. A retiree whose income collapses the year after a large Roth conversion
+        genuinely pays a four-figure surcharge on near-zero current income, which makes
+        total_tax/income arbitrarily large without anything being wrong.
+        """
         df, _, _ = scenario_data
         assert (df["effective_tax_rate"] >= 0).all(), "Negative effective tax rate"
-        assert (df["effective_tax_rate"] <= 0.60).all(), "Effective rate > 60%"
+        income = (df["ordinary_income"] + df["ltcg_income"]).clip(lower=1.0)
+        income_tax_rate = (df["total_tax"] - df["federal_irmaa"]) / income
+        assert (income_tax_rate <= 0.60).all(), "Income-tax rate > 60%"
 
     def test_no_negative_portfolio_before_depletion(self, scenario_data):
         """total_portfolio >= 0 for every year before the depletion year."""
@@ -3783,5 +3802,1663 @@ class TestFillRateCurve:
         assert any(pt["rate"] == 0.0 for pt in fc["curve"])  # 'no conversion' always evaluated
 
 
+# ===========================================================================
+# REGRESSIONS: v2.1.0 correctness audit
+# Each class guards one defect found by auditing the engine against
+# docs/research/prompt.md and against real tax law.
+# ===========================================================================
+
+
+class TestSocialSecurityProvisionalIncome:
+    """Taxable SS must be derived from the FULL year's AGI."""
+
+    def test_capital_gains_count_in_provisional_income(self):
+        from withdrawals import _taxable_ss
+        # $60k SS + $70k qualified dividends, MFJ. Capital gains are part of AGI and so
+        # part of provisional income; omitting them reported $0 of taxable SS.
+        assert _taxable_ss(0.0, 0.0, 60_000.0, "married_filing_jointly") == 0.0
+        with_gains = _taxable_ss(0.0, 70_000.0, 60_000.0, "married_filing_jointly")
+        assert abs(with_gains - 51_000.0) < 1.0, with_gains
+
+    def test_no_benefit_means_nothing_taxable(self):
+        from withdrawals import _taxable_ss
+        assert _taxable_ss(500_000.0, 500_000.0, 0.0, "single") == 0.0
+
+    def test_roth_conversion_triggers_the_ss_tax_torpedo(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=2_000_000, name="Trad"),
+                 _roth_account(balance=0.0, name="Roth"),
+                 _bank_account(balance=500_000, name="Cash")]
+        p = _base_profile(current_age=65, retirement_age=65, life_expectancy=70,
+                          filing_status="married_filing_jointly", spouse_age=65,
+                          social_security_benefit=60_000.0, social_security_start_age=65,
+                          spouse_ss_benefit=0.0, state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=50_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        rc = {"enabled": True, "start_age": 65, "end_age": 69,
+              "strategy": "fixed_amount", "fixed_amount": 150_000.0,
+              "source_account_ids": ["trad1"], "destination_account_id": "roth1"}
+        df, _ = simulate_retirement(accts, p, a, roth_conversion=rc)
+        row = df.iloc[0]
+        assert abs(row["roth_conversion"] - 150_000.0) < 1.0
+        # The conversion pushes provisional income past tier 2, so 85% of the benefit
+        # ($51,000) becomes taxable and must appear in ordinary income and MAGI.
+        assert row["ordinary_income"] >= 150_000.0 + 50_000.0, row["ordinary_income"]
+        assert row["magi"] >= 200_000.0, row["magi"]
+
+    def test_withdrawals_feed_provisional_income(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=1_500_000, name="Trad")]
+        p = _base_profile(current_age=66, retirement_age=66, life_expectancy=68,
+                          filing_status="single", social_security_benefit=40_000.0,
+                          social_security_start_age=66, state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=120_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        df, _ = simulate_retirement(accts, p, a)
+        # A $120k net spend funded from a traditional IRA makes 85% of a $40k benefit
+        # taxable; the old ordering evaluated SS before any withdrawal and saw $0.
+        assert df.iloc[0]["ordinary_income"] > 120_000.0
+        assert abs(df.iloc[0]["ordinary_income"] - (df.iloc[0]["traditional_withdrawal"]
+                   + df.iloc[0]["rmd_amount"] + 34_000.0)) < 1_500.0
+
+
+class TestSurplusReinvestment:
+    """Surplus cash must be conserved and must not depend on account ordering."""
+
+    def _run(self, accts):
+        from withdrawals import simulate_retirement
+        p = _base_profile(current_age=80, retirement_age=80, life_expectancy=85,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=10_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        return simulate_retirement(accts, p, a)
+
+    def test_surplus_is_order_independent(self):
+        trad = _trad_account(balance=3_000_000, name="Trad")
+        tx = _taxable_account(balance=1.0, basis=1.0, name="Brokerage")
+        tx["return_rate"], tx["qualified_dividend_yield"], tx["ordinary_income_yield"] = 0.07, 0.0, 0.0
+        bank = _bank_account(balance=1.0, name="Cash")
+        bank["return_rate"] = 0.001
+        a_first, _ = self._run([dict(trad), dict(tx), dict(bank)])
+        b_first, _ = self._run([dict(trad), dict(bank), dict(tx)])
+        # Reinvestment goes to the highest-returning destination either way. Previously the
+        # first matching account in list order won, a 36% swing in final legacy.
+        assert abs(a_first.iloc[-1]["total_portfolio"] - b_first.iloc[-1]["total_portfolio"]) < 1.0
+        assert a_first.iloc[-1]["bal_Brokerage"] > a_first.iloc[-1]["bal_Cash"]
+
+    def test_unplaceable_surplus_is_not_destroyed(self):
+        trad = _trad_account(balance=2_000_000, name="Trad")
+        trad["return_rate"] = 0.0   # zero growth so the cash identity is exact
+        df, summary = self._run([trad])
+        warns = [w for w in summary["warnings"] if w["type"] == "surplus_unplaceable"]
+        assert warns, "expected a warning when no account can hold the surplus"
+        # Nothing may be reported as reinvested when there is nowhere to put it, and the
+        # cash must still balance: start = final + taxes + spending.
+        assert df["surplus_reinvested"].sum() == 0.0
+        residual = (2_000_000.0 - df.iloc[-1]["total_portfolio"]
+                    - df["total_tax"].sum() - df["after_tax_spending"].sum())
+        assert abs(residual) < 1.0, residual
+
+    def test_surplus_conserved_with_a_destination(self):
+        accts = [_trad_account(balance=2_000_000, name="Trad"),
+                 _taxable_account(balance=0.0, basis=0.0, name="Brokerage")]
+        accts[0]["return_rate"] = 0.0   # zero growth so the cash identity is exact
+        accts[1]["return_rate"] = 0.0
+        accts[1]["qualified_dividend_yield"] = 0.0
+        accts[1]["ordinary_income_yield"] = 0.0
+        df, _ = self._run(accts)
+        assert df["surplus_reinvested"].sum() > 0
+        residual = (2_000_000.0 - df.iloc[-1]["total_portfolio"]
+                    - df["total_tax"].sum() - df["after_tax_spending"].sum())
+        assert abs(residual) < 1.0, residual
+
+
+class TestAge65Deductions:
+    def test_additional_standard_deduction_applies_per_senior(self):
+        from taxes import standard_deduction_for
+        from constants import STANDARD_DEDUCTION, ADDITIONAL_STD_DEDUCTION_65
+        base = STANDARD_DEDUCTION["married_filing_jointly"]
+        add = ADDITIONAL_STD_DEDUCTION_65["married_filing_jointly"]
+        assert standard_deduction_for("married_filing_jointly", 60, 60) == base
+        assert standard_deduction_for("married_filing_jointly", 66, 60) == base + add
+        assert standard_deduction_for("married_filing_jointly", 66, 67) == base + 2 * add
+
+    def test_spouse_age_ignored_for_single_filer(self):
+        from taxes import standard_deduction_for
+        from constants import STANDARD_DEDUCTION, ADDITIONAL_STD_DEDUCTION_65
+        got = standard_deduction_for("single", 70, 70)
+        assert got == STANDARD_DEDUCTION["single"] + ADDITIONAL_STD_DEDUCTION_65["single"]
+
+    def test_senior_bonus_requires_plan_year_and_sunsets(self):
+        from taxes import standard_deduction_for
+        no_year = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 100_000)
+        in_2026 = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 100_000, 2026)
+        in_2029 = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 100_000, 2029)
+        assert in_2026 == no_year + 12_000      # $6,000 x 2 seniors
+        assert in_2029 == no_year               # expired after 2028
+
+    def test_senior_bonus_phases_out_at_6_percent(self):
+        from taxes import standard_deduction_for
+        at_start = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 150_000, 2026)
+        at_200k = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 200_000, 2026)
+        assert abs((at_start - at_200k) - 50_000 * 0.06) < 1.0
+        # Fully phased out, never negative.
+        far = standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 1_000_000, 2026)
+        assert far == standard_deduction_for("married_filing_jointly", 66, 67, 1.0, 1_000_000)
+
+    def test_retiree_pays_less_tax_than_without_the_age_deduction(self):
+        from taxes import calculate_year_taxes
+        young = calculate_year_taxes(
+            ordinary_income=120_000, ltcg_income=0.0,
+            filing_status="married_filing_jointly", state="other", age=60,
+            spouse_age=60, num_medicare_eligible=0, state_tax_rate=0.0)
+        old = calculate_year_taxes(
+            ordinary_income=120_000, ltcg_income=0.0,
+            filing_status="married_filing_jointly", state="other", age=70,
+            spouse_age=70, num_medicare_eligible=0, state_tax_rate=0.0)
+        assert old["federal_ordinary"] < young["federal_ordinary"]
+
+
+class TestNiitThresholdNotIndexed:
+    def test_threshold_does_not_inflate(self):
+        from taxes import calculate_year_taxes
+        from constants import NIIT_THRESHOLD, NIIT_RATE
+        bf = 1.025 ** 30
+        # MAGI of exactly the statutory threshold + $100k of NII, 30 years out.
+        magi = NIIT_THRESHOLD["married_filing_jointly"] + 100_000
+        t = calculate_year_taxes(
+            ordinary_income=magi - 100_000, ltcg_income=100_000,
+            filing_status="married_filing_jointly", state="other", age=85,
+            spouse_age=85, num_medicare_eligible=0, state_tax_rate=0.0,
+            net_investment_income=100_000, bracket_factor=bf)
+        # IRC Sec. 1411(b) thresholds are statutory and unindexed, so the full $100k of
+        # excess MAGI is exposed even in year 30. Scaling the threshold gave $0 here.
+        assert abs(t["federal_niit"] - 100_000 * NIIT_RATE) < 1.0, t["federal_niit"]
+
+
+class TestIrmaaLookback:
+    def test_lagged_magi_sets_the_surcharge(self):
+        from taxes import calculate_year_taxes
+        kw = dict(ordinary_income=400_000, ltcg_income=0.0,
+                  filing_status="married_filing_jointly", state="other", age=70,
+                  spouse_age=70, num_medicare_eligible=2, state_tax_rate=0.0)
+        assert calculate_year_taxes(**kw)["federal_irmaa"] > 0
+        # A low MAGI two years ago means no surcharge this year, however high income is now.
+        assert calculate_year_taxes(irmaa_magi=100_000, **kw)["federal_irmaa"] == 0.0
+
+    def test_conversion_raises_irmaa_two_years_later(self):
+        from withdrawals import simulate_retirement
+        from constants import IRMAA_LOOKBACK_YEARS
+        accts = [_trad_account(balance=4_000_000, name="Trad"),
+                 _roth_account(balance=0.0, name="Roth"),
+                 _bank_account(balance=2_000_000, name="Cash")]
+        p = _base_profile(current_age=65, retirement_age=65, life_expectancy=75,
+                          filing_status="married_filing_jointly", spouse_age=65,
+                          social_security_benefit=0.0, spouse_ss_benefit=0.0,
+                          social_security_start_age=999, spouse_ss_start_age=999,
+                          state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=60_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        rc = {"enabled": True, "start_age": 66, "end_age": 66,
+              "strategy": "fixed_amount", "fixed_amount": 400_000.0,
+              "source_account_ids": ["trad1"], "destination_account_id": "roth1"}
+        df, _ = simulate_retirement(accts, p, a, roth_conversion=rc)
+        by_age = df.set_index("age")
+        conv_age = 66
+        # The surcharge lands two years after the conversion, not in the conversion year.
+        assert by_age.loc[conv_age + IRMAA_LOOKBACK_YEARS, "federal_irmaa"] > 0
+        assert by_age.loc[conv_age + IRMAA_LOOKBACK_YEARS + 1, "federal_irmaa"] == 0.0
+
+    def test_first_two_years_fall_back_to_current_magi(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=5_000_000, name="Trad")]
+        p = _base_profile(current_age=70, retirement_age=70, life_expectancy=74,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=400_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        df, _ = simulate_retirement(accts, p, a)
+        # No pre-retirement MAGI exists to look back to, so year 0 uses its own.
+        assert df.iloc[0]["federal_irmaa"] > 0
+
+
+class TestHarvestStateAwareness:
+    """0%-bracket gain harvesting must price in state tax and basis step-up at death."""
+
+    def _run(self, state_rate, mode=None, spend=5_000, basis=100_000, life_expectancy=67):
+        from withdrawals import simulate_retirement
+        tx = _taxable_account(balance=400_000, basis=basis, name="Brokerage")
+        tx["return_rate"], tx["use_global_return_rate"] = 0.0, False
+        tx["qualified_dividend_yield"] = tx["ordinary_income_yield"] = 0.0
+        p = _base_profile(current_age=65, retirement_age=65, life_expectancy=life_expectancy,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=state_rate)
+        kw = {"spending_mode": "fixed", "annual_spending_target": spend,
+              "inflation_rate": 0.0, "bracket_inflation_rate": 0.0,
+              "retirement_return_rate": 0.0}
+        if mode is not None:
+            kw["gain_harvest_mode"] = mode
+        return simulate_retirement([tx], p, _base_assumptions(**kw))
+
+    def test_no_state_tax_harvests_freely(self):
+        df, _ = self._run(0.0)
+        assert df["harvest_ltcg"].sum() > 0
+
+    def test_state_tax_blocks_a_bequest_only_harvest(self):
+        df, summary = self._run(0.05)
+        # Only ~$5k/yr of a $400k sleeve is ever spent, so almost all of the gain would be
+        # stepped up at death — paying 5% state tax now buys nothing.
+        assert df["harvest_ltcg"].sum() == 0
+        assert summary["harvest_skipped_years"] > 0
+        assert any(w["type"] == "harvest_skipped" for w in summary["warnings"])
+
+    def test_always_mode_restores_the_old_behaviour(self):
+        df, _ = self._run(0.05, mode="always")
+        assert df["harvest_ltcg"].sum() > 0
+
+    def test_never_mode_disables_harvesting(self):
+        df, _ = self._run(0.0, mode="never")
+        assert df["harvest_ltcg"].sum() == 0
+
+    def test_high_consumption_still_harvests_despite_state_tax(self):
+        # A 20-year horizon drawing $30k/yr consumes the whole $400k sleeve during life, so
+        # nothing is left to be stepped up and the federal saving outweighs the state cost.
+        # (Gain ratio is kept at 25% so the withdrawals themselves do not already exhaust
+        # the 0% bracket, which is what leaves room to harvest in the first place.)
+        df, _ = self._run(0.05, spend=30_000, basis=300_000, life_expectancy=85)
+        assert df["harvest_ltcg"].sum() > 0
+
+
+class TestOptimizerObjective:
+    def test_taxes_are_not_penalized_a_third_time(self):
+        import pandas as pd
+        from optimizer import _score
+        # Two plans, identical spending; plan B pays less tax but ends poorer.
+        rich = pd.DataFrame({"age": [65, 66], "actual_after_tax_net": [50_000, 50_000],
+                             "total_tax": [40_000, 40_000],
+                             "tax_adj_total_portfolio": [0, 435_471]})
+        poor = pd.DataFrame({"age": [65, 66], "actual_after_tax_net": [50_000, 50_000],
+                             "total_tax": [10_000, 10_000],
+                             "tax_adj_total_portfolio": [0, 380_796]})
+        assert _score(rich, {}, 0.20) > _score(poor, {}, 0.20)
+
+    def test_depletion_penalty_scales_with_the_plan(self):
+        import pandas as pd
+        from optimizer import _score
+
+        def plan(scale, depleted_age=None):
+            df = pd.DataFrame({"age": [65, 75, 85],
+                               "actual_after_tax_net": [scale, scale, scale],
+                               "total_tax": [0, 0, 0],
+                               "tax_adj_total_portfolio": [scale, scale, scale]})
+            return df, ({"portfolio_depleted_age": depleted_age} if depleted_age else {})
+
+        # A depleted plan always ranks below a solvent one, at any portfolio scale.
+        for scale in (10_000, 1_000_000, 30_000_000):
+            solvent = _score(*plan(scale), 0.20)
+            broke = _score(*plan(scale, depleted_age=75), 0.20)
+            assert broke < solvent, scale
+
+    def test_earlier_depletion_scores_worse(self):
+        import pandas as pd
+        from optimizer import _score
+        df = pd.DataFrame({"age": [65, 75, 85], "actual_after_tax_net": [1e5, 1e5, 1e5],
+                           "total_tax": [0, 0, 0],
+                           "tax_adj_total_portfolio": [1e5, 1e5, 1e5]})
+        early = _score(df, {"portfolio_depleted_age": 70}, 0.20)
+        late = _score(df, {"portfolio_depleted_age": 84}, 0.20)
+        assert early < late
+
+    def test_fill_rate_curve_prefers_the_wealthier_plan(self):
+        import json
+        from optimizer import compute_fill_rate_curve
+        with open("scenarios/test_trad_heavy_conversions.json") as f:
+            d = json.load(f)
+        res = compute_fill_rate_curve(d["accounts"], d["profile"], d["assumptions"], None, 0.20)
+        best = max(res["curve"], key=lambda c: c["score"])
+        richest = max(res["curve"], key=lambda c: c["after_tax_spend"] + 0.20 * c["legacy"])
+        # The suggested rate must be the one that leaves the most after-tax wealth, not the
+        # one that merely pays the least tax.
+        assert best["rate"] == richest["rate"]
+
+
+class TestMonteCarloReturnConvention:
+    def test_geometric_default_centres_on_the_deterministic_rate(self):
+        import numpy as np
+        from montecarlo_v2 import (_build_market_returns, DEFAULT_EQUITY_VOL,
+                                   DEFAULT_BOND_VOL)
+        target, stock_pct, n_yrs = 0.05, 0.70, 30
+        accts = [{"id": "a", "type": "taxable", "use_global_return_rate": True}]
+        ages = list(range(65, 65 + n_yrs))
+        rng = np.random.default_rng(11)
+
+        def median_cagr(geometric):
+            finals = []
+            for _ in range(4000):
+                z = rng.standard_normal((n_yrs, 2))
+                ez = z[:, 0]
+                bz = 0.10 * z[:, 0] + np.sqrt(0.99) * z[:, 1]
+                mr = _build_market_returns(accts, ages, ez, bz, DEFAULT_EQUITY_VOL,
+                                           DEFAULT_BOND_VOL, target, stock_pct, set(),
+                                           0.0, None, None, geometric)
+                f = 1.0
+                for y in mr:
+                    f *= (1 + y["a"])
+                finals.append(f)
+            return float(np.median(finals)) ** (1 / n_yrs) - 1
+
+        geo = median_cagr(True)
+        arith = median_cagr(False)
+        # The median trial must compound at roughly the rate the user entered, which is
+        # what withdrawals.simulate_retirement does with the same number.
+        assert abs(geo - target) < 0.005, geo
+        # Opting into the arithmetic convention still produces the old, lower median.
+        assert arith < geo - 0.005, (arith, geo)
+
+    # The test above exercises _build_market_returns directly, which proves the MATH but
+    # not the WIRING. These go through run_monte_carlo_v2 so that the path
+    # assumptions -> _mc_single_run_v2 -> _build_market_returns is covered too: a mutation
+    # pinning `geometric_means = False` inside _mc_single_run_v2 survived the math test.
+
+    def _wiring_fixture(self):
+        accts = [{"id": "x", "name": "Brokerage", "type": "taxable",
+                  "balance": 4_000_000.0, "basis": 4_000_000.0,
+                  "use_global_return_rate": True, "qualified_dividend_yield": 0.0,
+                  "ordinary_income_yield": 0.0, "return_rate": 0.05}]
+        prof = _base_profile(current_age=65, retirement_age=65, life_expectancy=90,
+                             filing_status="single", state_tax_rate=0.0,
+                             social_security_benefit=0.0, social_security_start_age=999,
+                             spouse_ss_benefit=0.0, spouse_age=65)
+        assum = _base_assumptions(spending_mode="fixed", annual_spending_target=80_000,
+                                  inflation_rate=0.0, bracket_inflation_rate=0.0,
+                                  retirement_return_rate=0.05)
+        return accts, prof, assum
+
+    def _median_ratio(self, convention):
+        from withdrawals import simulate_retirement
+        from montecarlo_v2 import run_monte_carlo_v2
+        accts, prof, assum = self._wiring_fixture()
+        a = dict(assum)
+        if convention is not None:
+            a["return_rate_convention"] = convention
+        det, _ = simulate_retirement(accts, prof, assum)
+        mc = run_monte_carlo_v2(accts, prof, a, n_runs=400, seed=11, stock_pct=0.70)
+        return mc["final_percentiles"][50] / det.iloc[-1]["total_portfolio"]
+
+    def test_default_convention_tracks_the_deterministic_baseline(self):
+        # The whole point of the fix: the median trial must land near the deterministic
+        # line the fan chart is drawn against, not systematically below it.
+        assert self._median_ratio(None) > 0.90, self._median_ratio(None)
+
+    def test_omitting_the_key_matches_explicit_geometric(self):
+        # Catches a broken default in run_monte_carlo_v2 / _mc_single_run_v2.
+        assert abs(self._median_ratio(None) - self._median_ratio("geometric")) < 1e-9
+
+    def test_arithmetic_convention_is_materially_more_pessimistic(self):
+        geo = self._median_ratio("geometric")
+        ari = self._median_ratio("arithmetic")
+        # Strict, with a real margin — a non-strict >= passed even when BOTH conventions
+        # were forced to arithmetic.
+        assert ari < geo - 0.05, (ari, geo)
+        assert ari < 0.85, ari
+
+
+# ===========================================================================
+# REGRESSIONS: v2.1.0 audit — expanded coverage
+# Direct unit tests for the helpers introduced by the audit, plus the
+# behaviours that are only observable end-to-end through simulate_retirement.
+# ===========================================================================
+
+
+class TestTaxableSsHelper:
+    """_taxable_ss boundaries, caps and monotonicity."""
+
+    def test_tier_boundaries_mfj(self):
+        from withdrawals import _taxable_ss
+        ss = 40_000.0
+        # Provisional = other + 0.5*SS. MFJ tier1 = 32,000, tier2 = 44,000.
+        # other = 12,000 -> provisional exactly 32,000 -> nothing taxable.
+        assert _taxable_ss(12_000.0, 0.0, ss, "married_filing_jointly") == 0.0
+        # other = 13,000 -> provisional 33,000 -> 50% of the 1,000 excess.
+        assert abs(_taxable_ss(13_000.0, 0.0, ss, "married_filing_jointly") - 500.0) < 0.01
+
+    def test_tier_boundaries_single(self):
+        from withdrawals import _taxable_ss
+        ss = 30_000.0
+        # Single tier1 = 25,000; provisional = other + 15,000.
+        assert _taxable_ss(10_000.0, 0.0, ss, "single") == 0.0
+        assert abs(_taxable_ss(11_000.0, 0.0, ss, "single") - 500.0) < 0.01
+
+    def test_capped_at_85_percent(self):
+        from withdrawals import _taxable_ss
+        ss = 50_000.0
+        got = _taxable_ss(1_000_000.0, 1_000_000.0, ss, "married_filing_jointly")
+        assert abs(got - 0.85 * ss) < 0.01
+
+    def test_ordinary_and_ltcg_are_interchangeable_in_provisional_income(self):
+        from withdrawals import _taxable_ss
+        # Provisional income does not care which kind of AGI the dollar is.
+        a = _taxable_ss(50_000.0, 0.0, 40_000.0, "married_filing_jointly")
+        b = _taxable_ss(0.0, 50_000.0, 40_000.0, "married_filing_jointly")
+        c = _taxable_ss(25_000.0, 25_000.0, 40_000.0, "married_filing_jointly")
+        assert abs(a - b) < 0.01 and abs(a - c) < 0.01
+
+    def test_monotonic_non_decreasing_in_other_income(self):
+        from withdrawals import _taxable_ss
+        prev = -1.0
+        for other in range(0, 200_000, 5_000):
+            got = _taxable_ss(float(other), 0.0, 40_000.0, "married_filing_jointly")
+            assert got >= prev - 1e-9, other
+            prev = got
+
+
+class TestStateLtcgMarginalRate:
+    """The finite-difference state LTCG rate must track each state's real schedule."""
+
+    def test_california_taxes_gains_as_ordinary_income(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        r = _state_ltcg_marginal_rate("california", 0.0, 150_000, 50_000,
+                                      "married_filing_jointly", 1.0)
+        assert abs(r - 0.093) < 0.005, r
+
+    def test_montana_uses_preferential_ltcg_brackets(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        low = _state_ltcg_marginal_rate("montana", 0.0, 40_000, 10_000,
+                                        "married_filing_jointly", 1.0)
+        high = _state_ltcg_marginal_rate("montana", 0.0, 300_000, 10_000,
+                                         "married_filing_jointly", 1.0)
+        # HB337: 3.0% lower bracket, 4.1% upper — not the 4.7%/5.65% ordinary rates.
+        assert abs(low - 0.030) < 0.002, low
+        assert abs(high - 0.041) < 0.002, high
+
+    def test_flat_rate_state_passes_through(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        assert _state_ltcg_marginal_rate("other", 0.05, 100_000, 10_000, "single", 1.0) == 0.05
+
+    def test_no_income_tax_state_is_free(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        assert _state_ltcg_marginal_rate("other", 0.0, 100_000, 10_000, "single", 1.0) == 0.0
+
+    def test_never_negative(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        for state in ("california", "montana", "other"):
+            for ord_inc in (0, 50_000, 500_000):
+                r = _state_ltcg_marginal_rate(state, -0.1, ord_inc, 0.0, "single", 1.0)
+                assert r >= 0.0, (state, ord_inc)
+
+    def test_bracket_factor_shifts_the_threshold(self):
+        from withdrawals import _state_ltcg_marginal_rate
+        # $150k of ordinary income clears MT's $95k MFJ LTCG threshold once the $32.2k
+        # standard deduction is applied ($117.8k taxable), so gains sit in the 4.1%
+        # bracket. Doubling the bracket factor doubles both deduction and threshold,
+        # dropping the same income back into the 3.0% bracket.
+        nominal = _state_ltcg_marginal_rate("montana", 0.0, 150_000, 0.0,
+                                            "married_filing_jointly", 1.0)
+        indexed = _state_ltcg_marginal_rate("montana", 0.0, 150_000, 0.0,
+                                            "married_filing_jointly", 2.0)
+        assert abs(nominal - 0.041) < 0.002, nominal
+        assert abs(indexed - 0.030) < 0.002, indexed
+
+
+class TestEffectiveReturnRate:
+    """Surplus routing must use the rate Step 7 will really apply."""
+
+    def test_global_flag_beats_a_stale_own_rate(self):
+        from withdrawals import _effective_return_rate
+        a = {"type": "taxable", "return_rate": 0.001, "use_global_return_rate": True}
+        assert _effective_return_rate(a, 0.07) == 0.07
+
+    def test_own_rate_honoured_when_flag_is_off(self):
+        from withdrawals import _effective_return_rate
+        a = {"type": "taxable", "return_rate": 0.001, "use_global_return_rate": False}
+        assert _effective_return_rate(a, 0.07) == 0.001
+
+    def test_bank_and_rental_always_use_their_own_rate(self):
+        from withdrawals import _effective_return_rate
+        for t in ("bank", "rental_property"):
+            a = {"type": t, "return_rate": 0.02, "use_global_return_rate": True}
+            assert _effective_return_rate(a, 0.07) == 0.02
+
+
+class TestReinvestSurplusHelper:
+    def _accts(self):
+        return [
+            {"id": "a", "name": "Slow", "type": "taxable", "balance": 0.0, "basis": 0.0,
+             "return_rate": 0.01, "use_global_return_rate": False},
+            {"id": "b", "name": "Global", "type": "taxable", "balance": 0.0, "basis": 0.0,
+             "return_rate": 0.001, "use_global_return_rate": True},
+            {"id": "c", "name": "Bank", "type": "bank", "balance": 0.0, "return_rate": 0.05},
+        ]
+
+    def test_picks_highest_effective_return_taxable_account(self):
+        from withdrawals import _reinvest_surplus
+        accts = self._accts()
+        name, placed = _reinvest_surplus(accts, 1_000.0, 0.07)
+        # "Global" grows at the 7% global rate despite its stale 0.1% own rate, so it beats
+        # both the 1% own-rate brokerage and the 5% bank.
+        assert (name, placed) == ("Global", 1_000.0)
+        dest = next(a for a in accts if a["name"] == "Global")
+        assert dest["balance"] == 1_000.0
+
+    def test_taxable_deposit_steps_up_basis(self):
+        from withdrawals import _reinvest_surplus
+        accts = self._accts()
+        _reinvest_surplus(accts, 1_000.0, 0.07)
+        dest = next(a for a in accts if a["name"] == "Global")
+        # Surplus is after-tax cash, so the deposit is basis, not gain.
+        assert dest["basis"] == 1_000.0
+
+    def test_taxable_preferred_over_a_higher_yielding_bank(self):
+        from withdrawals import _reinvest_surplus
+        accts = [a for a in self._accts() if a["name"] in ("Slow", "Bank")]
+        name, _ = _reinvest_surplus(accts, 500.0, 0.0)
+        assert name == "Slow"
+
+    def test_falls_back_to_bank_and_adds_no_basis(self):
+        from withdrawals import _reinvest_surplus
+        accts = [{"id": "c", "name": "Bank", "type": "bank", "balance": 10.0,
+                  "return_rate": 0.05}]
+        name, placed = _reinvest_surplus(accts, 500.0, 0.07)
+        assert (name, placed) == ("Bank", 500.0)
+        assert accts[0]["balance"] == 510.0
+        assert "basis" not in accts[0]   # a bank account has no cost basis
+
+    def test_returns_none_when_nothing_can_hold_cash(self):
+        from withdrawals import _reinvest_surplus
+        accts = [{"id": "t", "name": "Trad", "type": "traditional_ira", "balance": 1.0}]
+        assert _reinvest_surplus(accts, 500.0, 0.07) == (None, 0.0)
+        assert accts[0]["balance"] == 1.0   # untouched
+
+    def test_zero_or_negative_amount_is_a_no_op(self):
+        from withdrawals import _reinvest_surplus
+        accts = self._accts()
+        assert _reinvest_surplus(accts, 0.0, 0.07) == (None, 0.0)
+        assert _reinvest_surplus(accts, -5.0, 0.07) == (None, 0.0)
+        assert all(a["balance"] == 0.0 for a in accts)
+
+    def test_picks_highest_bank_when_several(self):
+        from withdrawals import _reinvest_surplus
+        accts = [{"id": "x", "name": "Low", "type": "bank", "balance": 0.0, "return_rate": 0.01},
+                 {"id": "y", "name": "High", "type": "bank", "balance": 0.0, "return_rate": 0.04}]
+        assert _reinvest_surplus(accts, 100.0, 0.07)[0] == "High"
+
+
+class TestConversionHeadroomFixedPoint:
+    """fill_to_bracket must account for the taxable SS the conversion itself creates."""
+
+    def _run(self, ss, spouse_ss, target_bracket=0.22):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=3_000_000, name="Trad"),
+                 _roth_account(balance=0.0, name="Roth"),
+                 _bank_account(balance=1_000_000, name="Cash")]
+        for a in accts:
+            a["return_rate"] = 0.0
+        p = _base_profile(current_age=67, retirement_age=67, life_expectancy=69,
+                          filing_status="married_filing_jointly", spouse_age=67,
+                          state_tax_rate=0.0,
+                          social_security_benefit=ss, social_security_start_age=67,
+                          spouse_ss_benefit=spouse_ss, spouse_ss_start_age=67)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=60_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        rc = {"enabled": True, "start_age": 67, "end_age": 68,
+              "strategy": "fill_to_bracket", "target_bracket": target_bracket,
+              "source_account_ids": ["trad1"], "destination_account_id": "roth1"}
+        return simulate_retirement(accts, p, a, roth_conversion=rc)
+
+    def _ceiling(self, target_bracket=0.22):
+        from taxes import bracket_ceiling_for_rate, standard_deduction_for
+        std = standard_deduction_for("married_filing_jointly", 67, 67, 1.0)
+        return bracket_ceiling_for_rate(target_bracket, "married_filing_jointly", 1.0) + std
+
+    def test_conversion_does_not_overshoot_the_bracket(self):
+        df, _ = self._run(50_000.0, 30_000.0)
+        row = df.iloc[0]
+        ceiling = self._ceiling()
+        # Without the fixed point the conversion filled to the ceiling and the taxable SS
+        # it created then pushed total ordinary income straight past it.
+        assert row["ordinary_income"] <= ceiling + 1.0, (row["ordinary_income"], ceiling)
+        assert row["roth_conversion"] > 0
+
+    def test_taxable_ss_exactly_accounts_for_the_gap(self):
+        df, _ = self._run(50_000.0, 30_000.0)
+        row = df.iloc[0]
+        # $80k of benefits, provisional income far past tier 2 -> 85% taxable.
+        expected_ss_taxable = 0.85 * 80_000.0
+        assert abs(row["ordinary_income"] - (row["roth_conversion"] + expected_ss_taxable)) < 1.0
+        assert abs(row["ordinary_income"] - self._ceiling()) < 1.0
+
+    def test_no_social_security_fills_the_whole_bracket(self):
+        df, _ = self._run(0.0, 0.0)
+        row = df.iloc[0]
+        # With no benefit there is no torpedo, so the conversion reaches the ceiling itself.
+        assert abs(row["roth_conversion"] - self._ceiling()) < 1.0
+
+    def test_headroom_uses_the_age_aware_deduction(self):
+        from taxes import bracket_ceiling_for_rate
+        from constants import STANDARD_DEDUCTION
+        df, _ = self._run(0.0, 0.0)
+        bare = bracket_ceiling_for_rate(0.22, "married_filing_jointly", 1.0) \
+            + STANDARD_DEDUCTION["married_filing_jointly"]
+        # Both spouses are 67, so the 65+ addition widens the window beyond the base
+        # deduction the old code used.
+        assert df.iloc[0]["roth_conversion"] > bare
+
+
+class TestSeniorDeductionThroughSimulation:
+    """The temporary senior bonus must flow through the sim and then sunset."""
+
+    def _run(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=3_000_000, name="Trad")]
+        accts[0]["return_rate"] = 0.0
+        p = _base_profile(current_age=67, retirement_age=67, life_expectancy=72,
+                          filing_status="married_filing_jointly", spouse_age=67,
+                          state_tax_rate=0.0, social_security_benefit=0.0,
+                          social_security_start_age=999, spouse_ss_benefit=0.0,
+                          spouse_ss_start_age=999)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=60_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        return simulate_retirement(accts, p, a)
+
+    def test_bonus_applies_through_2028_then_expires(self):
+        from constants import (PLAN_BASE_YEAR, STANDARD_DEDUCTION,
+                               ADDITIONAL_STD_DEDUCTION_65, SENIOR_DEDUCTION_AMOUNT,
+                               SENIOR_DEDUCTION_LAST_YEAR)
+        df, _ = self._run()
+        permanent = (STANDARD_DEDUCTION["married_filing_jointly"]
+                     + 2 * ADDITIONAL_STD_DEDUCTION_65["married_filing_jointly"])
+        with_bonus = permanent + 2 * SENIOR_DEDUCTION_AMOUNT
+        for _, row in df.iterrows():
+            year = PLAN_BASE_YEAR + int(row["age"]) - 67
+            if row["ordinary_income"] > 0 and int(row["age"]) < 72:   # pre-survivor years
+                expected = with_bonus if year <= SENIOR_DEDUCTION_LAST_YEAR else permanent
+                assert abs(row["std_deduction"] - expected) < 1.0, (year, row["std_deduction"])
+
+    def test_survivor_transition_switches_to_single_with_one_senior(self):
+        from constants import STANDARD_DEDUCTION, ADDITIONAL_STD_DEDUCTION_65
+        df, summary = self._run()
+        assert any(w["type"] == "survivor_transition" for w in summary["warnings"])
+        last = df.iloc[-1]
+        expected = (STANDARD_DEDUCTION["single"] + ADDITIONAL_STD_DEDUCTION_65["single"])
+        # Post-transition: single filer, and only one person left to claim the addition.
+        assert abs(last["std_deduction"] - expected) < 1.0, last["std_deduction"]
+
+    def test_deduction_never_below_the_base_amount(self):
+        from constants import STANDARD_DEDUCTION
+        df, _ = self._run()
+        assert (df["std_deduction"] >= STANDARD_DEDUCTION["single"] - 1.0).all()
+
+
+class TestHarvestModeFailSafe:
+    def _run(self, mode):
+        from withdrawals import simulate_retirement
+        tx = _taxable_account(balance=400_000, basis=100_000, name="Brokerage")
+        tx["return_rate"], tx["use_global_return_rate"] = 0.0, False
+        tx["qualified_dividend_yield"] = tx["ordinary_income_yield"] = 0.0
+        p = _base_profile(current_age=65, retirement_age=65, life_expectancy=67,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=0.05)
+        kw = {"spending_mode": "fixed", "annual_spending_target": 5_000,
+              "inflation_rate": 0.0, "bracket_inflation_rate": 0.0,
+              "retirement_return_rate": 0.0}
+        if mode is not _MISSING:
+            kw["gain_harvest_mode"] = mode
+        return simulate_retirement([tx], p, _base_assumptions(**kw))
+
+    def test_unknown_mode_falls_back_to_the_safe_default(self):
+        # A typo must not silently restore the unconditional harvest this mode corrects.
+        for bogus in ("alway", "State_Aware", "", None, 1):
+            df, _ = self._run(bogus)
+            assert df["harvest_ltcg"].sum() == 0, bogus
+
+    def test_omitting_the_key_matches_state_aware(self):
+        omitted, _ = self._run(_MISSING)
+        explicit, _ = self._run("state_aware")
+        assert omitted["harvest_ltcg"].sum() == explicit["harvest_ltcg"].sum() == 0
+
+    def test_harvesting_never_lowers_basis(self):
+        from withdrawals import simulate_retirement
+        tx = _taxable_account(balance=400_000, basis=100_000, name="Brokerage")
+        tx["return_rate"], tx["use_global_return_rate"] = 0.0, False
+        tx["qualified_dividend_yield"] = tx["ordinary_income_yield"] = 0.0
+        p = _base_profile(current_age=65, retirement_age=65, life_expectancy=70,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=5_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0, gain_harvest_mode="always")
+        _, summary = simulate_retirement([tx], p, a)
+        final = summary["final_accounts"][0]
+        assert final["basis"] >= 100_000.0
+
+
+class TestDiagnosticColumns:
+    """irmaa_magi and std_deduction are surfaced per year and internally consistent."""
+
+    def _run(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=5_000_000, name="Trad")]
+        accts[0]["return_rate"] = 0.0
+        p = _base_profile(current_age=66, retirement_age=66, life_expectancy=74,
+                          filing_status="single", social_security_start_age=999,
+                          state_tax_rate=0.0)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=200_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        return simulate_retirement(accts, p, a)
+
+    def test_columns_exist(self):
+        df, _ = self._run()
+        assert "irmaa_magi" in df.columns and "std_deduction" in df.columns
+
+    def test_irmaa_magi_is_the_magi_from_two_years_earlier(self):
+        from constants import IRMAA_LOOKBACK_YEARS
+        df, _ = self._run()
+        magi = df["magi"].tolist()
+        lagged = df["irmaa_magi"].tolist()
+        for i in range(len(magi)):
+            expected = magi[i - IRMAA_LOOKBACK_YEARS] if i >= IRMAA_LOOKBACK_YEARS else magi[i]
+            assert abs(lagged[i] - expected) < 1.0, i
+
+    def test_first_two_years_use_their_own_magi(self):
+        df, _ = self._run()
+        for i in (0, 1):
+            assert abs(df.iloc[i]["irmaa_magi"] - df.iloc[i]["magi"]) < 1.0
+
+
+class TestFixedNetSolveWithLookback:
+    """The binary search must still hit its after-tax target with IRMAA lagged."""
+
+    def test_target_is_met_every_year(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(balance=4_000_000, name="Trad"),
+                 _taxable_account(balance=1_000_000, basis=600_000, name="Brokerage"),
+                 _bank_account(balance=200_000, name="Cash")]
+        for a in accts:
+            a["return_rate"] = 0.0
+        p = _base_profile(current_age=66, retirement_age=66, life_expectancy=76,
+                          filing_status="married_filing_jointly", spouse_age=66,
+                          social_security_benefit=40_000.0, social_security_start_age=67,
+                          spouse_ss_benefit=20_000.0, spouse_ss_start_age=67,
+                          state_tax_rate=0.05)
+        a = _base_assumptions(spending_mode="fixed", annual_spending_target=150_000,
+                              inflation_rate=0.0, bracket_inflation_rate=0.0,
+                              retirement_return_rate=0.0)
+        df, summary = simulate_retirement(accts, p, a)
+        assert summary["portfolio_depleted_age"] is None
+        # Binary search converges to $1; allow a little slack for the surplus branch.
+        gap = (df["actual_after_tax_net"] - df["net_spending_target"]).abs()
+        assert gap.max() < 50.0, gap.max()
+
+
+class TestOptimizerV2IncomeEstimator:
+    def _fixtures(self):
+        prof = _base_profile(current_age=60, retirement_age=62, life_expectancy=90,
+                             filing_status="married_filing_jointly", spouse_age=60,
+                             social_security_benefit=40_000.0, social_security_start_age=62,
+                             spouse_ss_benefit=20_000.0, spouse_ss_start_age=62)
+        assum = _base_assumptions(inflation_rate=0.0, bracket_inflation_rate=0.025)
+        accts = [_taxable_account(balance=500_000, basis=500_000, name="Brokerage")]
+        accts[0]["ordinary_income_yield"] = 0.01
+        accts[0]["qualified_dividend_yield"] = 0.01
+        return prof, assum, accts
+
+    def test_irmaa_counts_only_the_taxable_part_of_social_security(self):
+        from optimizer_v2 import _estimate_nonconv_income
+        prof, assum, accts = self._fixtures()
+        full = _estimate_nonconv_income(prof, accts, assum, 68, 62, 62, ss_in_magi="full")
+        taxable = _estimate_nonconv_income(prof, accts, assum, 68, 62, 62, ss_in_magi="taxable")
+        # ACA MAGI counts the gross benefit; IRMAA MAGI is AGI, which holds only the
+        # taxable portion. Counting gross for IRMAA overstated income and suppressed
+        # conversion headroom.
+        assert taxable < full
+        assert abs(full - (60_000.0 + 10_000.0)) < 1.0
+        # $60k benefit against $10k of other income -> provisional $40k, tier 1.
+        assert abs(taxable - (10_000.0 + 4_000.0)) < 1.0, taxable
+
+    def test_default_is_the_aca_definition(self):
+        from optimizer_v2 import _estimate_nonconv_income
+        prof, assum, accts = self._fixtures()
+        assert (_estimate_nonconv_income(prof, accts, assum, 68, 62, 62)
+                == _estimate_nonconv_income(prof, accts, assum, 68, 62, 62, ss_in_magi="full"))
+
+    def test_bracket_factor_at_compounds_from_today(self):
+        from optimizer_v2 import _bracket_factor_at
+        prof, assum, _ = self._fixtures()
+        assert _bracket_factor_at(prof, assum, 60) == 1.0
+        assert abs(_bracket_factor_at(prof, assum, 68) - 1.025 ** 8) < 1e-9
+        # Never discounts backwards for an age in the past.
+        assert _bracket_factor_at(prof, assum, 50) == 1.0
+
+    def test_cliff_ceilings_are_inflation_indexed(self):
+        from optimizer_v2 import _irmaa_headroom, _aca_headroom
+        prof, assum, accts = self._fixtures()
+        indexed = _irmaa_headroom(prof, accts, assum, 62, 62)
+        flat_assum = dict(assum)
+        flat_assum["bracket_inflation_rate"] = 0.0
+        unindexed = _irmaa_headroom(prof, accts, flat_assum, 62, 62)
+        # The income estimate is projected forward, so the ceiling must be too, otherwise
+        # headroom shrinks every year for no real reason.
+        assert indexed > unindexed
+        assert _aca_headroom(prof, accts, assum, 62, 62) >= 0.0
+
+    def test_headroom_never_negative(self):
+        from optimizer_v2 import _irmaa_headroom, _aca_headroom
+        prof, assum, accts = self._fixtures()
+        prof["social_security_benefit"] = 500_000.0
+        prof["spouse_ss_benefit"] = 500_000.0
+        assert _irmaa_headroom(prof, accts, assum, 62, 62) == 0.0
+        assert _aca_headroom(prof, accts, assum, 62, 62) == 0.0
+
+
+class TestScoreIsTaxBlind:
+    def test_identical_outcomes_with_different_taxes_score_the_same(self):
+        import pandas as pd
+        from optimizer import _score
+        base = {"age": [65, 66], "actual_after_tax_net": [50_000, 50_000],
+                "tax_adj_total_portfolio": [0, 500_000]}
+        low = pd.DataFrame({**base, "total_tax": [1_000, 1_000]})
+        high = pd.DataFrame({**base, "total_tax": [900_000, 900_000]})
+        # Taxes are already inside actual_after_tax_net and the terminal portfolio; the
+        # objective must not charge them again.
+        assert _score(low, {}, 0.20) == _score(high, {}, 0.20)
+
+    def test_empty_frame_scores_negative_infinity(self):
+        import pandas as pd
+        from optimizer import _score
+        assert _score(pd.DataFrame(), {}, 0.20) == float("-inf")
+        assert _score(None, {}, 0.20) == float("-inf")
+
+    def test_legacy_weight_is_respected(self):
+        import pandas as pd
+        from optimizer import _score
+        df = pd.DataFrame({"age": [65], "actual_after_tax_net": [100_000],
+                           "total_tax": [0], "tax_adj_total_portfolio": [1_000_000]})
+        assert abs(_score(df, {}, 0.0) - 100_000) < 1e-6
+        assert abs(_score(df, {}, 0.50) - 600_000) < 1e-6
+
+
+class TestMonteCarloHelperMath:
+    def test_geo_to_arith_adds_half_the_variance(self):
+        from montecarlo_v2 import _geo_to_arith
+        assert abs(_geo_to_arith(0.05, 0.16) - (0.05 + 0.5 * 0.16 ** 2)) < 1e-12
+        assert _geo_to_arith(0.05, 0.0) == 0.05
+
+    def test_portfolio_vol_reduces_with_lower_correlation(self):
+        from montecarlo_v2 import _portfolio_vol
+        perfect = _portfolio_vol(0.5, 0.16, 0.06, 1.0)
+        uncorr = _portfolio_vol(0.5, 0.16, 0.06, 0.0)
+        assert abs(perfect - (0.5 * 0.16 + 0.5 * 0.06)) < 1e-9   # weighted average
+        assert uncorr < perfect                                   # diversification
+
+    def test_portfolio_vol_endpoints(self):
+        from montecarlo_v2 import _portfolio_vol
+        assert abs(_portfolio_vol(1.0, 0.155, 0.055, 0.10) - 0.155) < 1e-9
+        assert abs(_portfolio_vol(0.0, 0.155, 0.055, 0.10) - 0.055) < 1e-9
+
+    def test_log_mu_sets_the_arithmetic_mean(self):
+        import numpy as np
+        from montecarlo_v2 import _log_mu
+        mean, vol = 0.06, 0.18
+        # E[1+r] = exp(log_mu + vol^2/2) must equal 1 + mean.
+        assert abs(np.exp(_log_mu(mean, vol) + 0.5 * vol ** 2) - (1 + mean)) < 1e-12
+
+    def _return_at_median_draw(self, corr):
+        import numpy as np
+        from montecarlo_v2 import (_build_market_returns, DEFAULT_EQUITY_VOL,
+                                   DEFAULT_BOND_VOL)
+        accts = [{"id": "a", "type": "taxable", "use_global_return_rate": True}]
+        # z = 0 isolates the drift term, so this is exact rather than sampled.
+        mr = _build_market_returns(accts, [65], np.array([0.0]), np.array([0.0]),
+                                   DEFAULT_EQUITY_VOL, DEFAULT_BOND_VOL, 0.05, 0.70,
+                                   set(), 0.0, None, None, True, corr)
+        return mr[0]["a"]
+
+    def test_equity_bond_correlation_feeds_the_variance_correction(self):
+        # The geometric->arithmetic conversion uses PORTFOLIO volatility, which depends on
+        # the stock/bond correlation. A caller that hardcodes the correlation (rather than
+        # passing the user's) silently uses the wrong drift; this shifts the mean only
+        # ~0.16pp, which is far too fine for a Monte Carlo median to detect, so assert it
+        # directly on the drift.
+        lo = self._return_at_median_draw(0.0)
+        mid = self._return_at_median_draw(0.10)
+        hi = self._return_at_median_draw(1.0)
+        assert lo < mid < hi, (lo, mid, hi)
+        assert abs(hi - lo) > 1e-3, (lo, hi)
+
+    def test_correlation_defaults_to_the_module_constant(self):
+        from montecarlo_v2 import DEFAULT_EQUITY_BOND_CORR
+        import numpy as np
+        from montecarlo_v2 import (_build_market_returns, DEFAULT_EQUITY_VOL,
+                                   DEFAULT_BOND_VOL)
+        accts = [{"id": "a", "type": "taxable", "use_global_return_rate": True}]
+        omitted = _build_market_returns(accts, [65], np.array([0.0]), np.array([0.0]),
+                                        DEFAULT_EQUITY_VOL, DEFAULT_BOND_VOL, 0.05, 0.70,
+                                        set(), 0.0, None, None, True)[0]["a"]
+        assert abs(omitted - self._return_at_median_draw(DEFAULT_EQUITY_BOND_CORR)) < 1e-12
+
+
+class TestMonteCarloV1ReturnConvention:
+    def test_median_compounds_at_the_entered_rate(self):
+        import numpy as np
+        from montecarlo import _build_market_returns
+        target, vol, stock_pct, n = 0.05, 0.12, 0.70, 30
+        accts = [{"id": "a", "type": "taxable", "use_global_return_rate": True}]
+        ages = list(range(65, 65 + n))
+
+        def median_cagr(geometric):
+            rng = np.random.default_rng(42)
+            finals = []
+            for _ in range(3000):
+                mr = _build_market_returns(accts, ages, rng, vol, stock_pct, target,
+                                           set(), 0.0, geometric)
+                f = 1.0
+                for y in mr:
+                    f *= (1 + y["a"])
+                finals.append(f)
+            return float(np.median(finals)) ** (1 / n) - 1
+
+        geo, arith = median_cagr(True), median_cagr(False)
+        assert abs(geo - target) < 0.005, geo
+        assert arith < geo - 0.002, (arith, geo)
+
+
+class TestCmaPresetGeometricConversion:
+    def test_preset_sleeve_means_are_treated_as_compound(self):
+        import numpy as np
+        from montecarlo_v2 import _build_market_returns, CMA_PRESETS
+        pre = CMA_PRESETS["jpm_2026"]
+        n = 30
+        accts = [{"id": "a", "type": "taxable", "use_global_return_rate": True}]
+        ages = list(range(65, 65 + n))
+
+        def median_cagr(geometric):
+            rng = np.random.default_rng(7)
+            finals = []
+            for _ in range(3000):
+                z = rng.standard_normal((n, 2))
+                ez = z[:, 0]
+                bz = 0.1 * z[:, 0] + np.sqrt(0.99) * z[:, 1]
+                # 100% equity isolates the equity sleeve's calibration.
+                mr = _build_market_returns(accts, ages, ez, bz, pre["equity_vol"],
+                                           pre["bond_vol"], 0.05, 1.0, set(), 0.0,
+                                           pre["equity_mean"], pre["bond_mean"], geometric)
+                f = 1.0
+                for y in mr:
+                    f *= (1 + y["a"])
+                finals.append(f)
+            return float(np.median(finals)) ** (1 / n) - 1
+
+        geo, arith = median_cagr(True), median_cagr(False)
+        # Published CMAs quote annualized (geometric) returns, so the median trial should
+        # land near the preset's stated equity mean rather than well below it.
+        assert abs(geo - pre["equity_mean"]) < 0.005, geo
+        assert arith < geo - 0.005, (arith, geo)
+
+
+# ===========================================================================
+# NEEDS-CONSTRAINED WEALTH OBJECTIVE
+# ===========================================================================
+
+def _needs_df(need, delivered, final_wealth, ages=(65, 66, 67), cum_infl=None):
+    """Minimal ret_df for scoring/needs tests. `need` and `delivered` are per-year
+    after-tax figures; shortfall is derived the way the engine derives it."""
+    import pandas as pd
+    n = len(ages)
+    need = [need] * n if not isinstance(need, (list, tuple)) else list(need)
+    delivered = [delivered] * n if not isinstance(delivered, (list, tuple)) else list(delivered)
+    short = [max(0.0, nd - dl) for nd, dl in zip(need, delivered)]
+    wealth = [0.0] * (n - 1) + [final_wealth]
+    return pd.DataFrame({
+        "age": list(ages),
+        "spending_target": [nd * 1.2 for nd in need],
+        "net_spending_target": need,
+        "actual_after_tax_net": delivered,
+        "spending_shortfall": short,
+        "cum_inflation": list(cum_infl) if cum_infl else [1.0] * n,
+        "total_tax": [0.0] * n,
+        "healthcare_cost": [0.0] * n,
+        "surplus_reinvested": [0.0] * n,
+        "ss_income": [0.0] * n,
+        "rental_income": [0.0] * n,
+        "investment_income": [0.0] * n,
+        "rmd_amount": [0.0] * n,
+        "taxable_withdrawal": [0.0] * n,
+        "traditional_withdrawal": list(delivered),
+        "roth_withdrawal": [0.0] * n,
+        "bank_withdrawal": [0.0] * n,
+        "tax_adj_total_portfolio": wealth,
+        "total_portfolio": wealth,
+    })
+
+
+def _needs_summary(df):
+    """The summary the engine would emit for such a frame. The engine GUARANTEES that
+    portfolio_depleted_age is set on the first year short by more than $1 (asserted in
+    TestEngineShortfallReporting), so a score fixture that omits it is not a plan the
+    engine can produce — and it is the depletion term, scaled to the plan's own wealth,
+    that gives the needs constraint its teeth."""
+    short = df["spending_shortfall"]
+    first = df.loc[short > 1.0, "age"]
+    return {
+        "lifetime_spending_shortfall": float(short.sum()),
+        "years_with_shortfall": int((short > 1.0).sum()),
+        "portfolio_depleted_age": int(first.iloc[0]) if not first.empty else None,
+    }
+
+
+class TestEngineShortfallReporting:
+    """The engine must report the unmet need in DOLLARS, not just a flag."""
+
+    def test_fixed_net_plan_that_can_be_funded_reports_no_shortfall(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(2_000_000), _bank_account(100_000)]
+        df, summary = simulate_retirement(
+            accts, _base_profile(retirement_age=65, current_age=65, life_expectancy=75),
+            _base_assumptions(spending_mode="fixed", annual_spending_target=60_000),
+            None, None,
+        )
+        # The engine applies its own $1 tolerance before accumulating, so a solved
+        # fixed-net plan reports EXACTLY zero rather than a trail of solver residue.
+        assert summary["years_with_shortfall"] == 0
+        assert summary["lifetime_spending_shortfall"] == 0.0
+        assert (df["spending_shortfall"] == 0.0).all()
+
+    def test_unaffordable_plan_reports_dollar_shortfall_and_matches_depletion(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(150_000)]
+        df, summary = simulate_retirement(
+            accts, _base_profile(retirement_age=65, current_age=65, life_expectancy=80,
+                                 social_security_benefit=0.0),
+            _base_assumptions(spending_mode="fixed", annual_spending_target=120_000),
+            None, None,
+        )
+        assert summary["years_with_shortfall"] > 0
+        assert summary["lifetime_spending_shortfall"] > 100_000
+        # The dollar column and the summary aggregate must agree.
+        assert df["spending_shortfall"].sum() == pytest.approx(
+            summary["lifetime_spending_shortfall"], rel=1e-9)
+        # The first short year is exactly where depletion was flagged.
+        first_short = int(df.loc[df["spending_shortfall"] > 1.0, "age"].iloc[0])
+        assert summary["portfolio_depleted_age"] == first_short
+
+    def test_cum_inflation_starts_at_one_and_tracks_the_assumed_rate(self):
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(1_000_000)]
+        df, _ = simulate_retirement(
+            accts, _base_profile(retirement_age=65, current_age=65, life_expectancy=75),
+            _base_assumptions(inflation_rate=0.03), None, None,
+        )
+        assert df["cum_inflation"].iloc[0] == pytest.approx(1.0)
+        # Year k (0-indexed) carries (1.03)^k.
+        for k in range(len(df)):
+            assert df["cum_inflation"].iloc[k] == pytest.approx(1.03 ** k, rel=1e-9)
+
+    def test_cum_inflation_follows_a_stochastic_sequence(self):
+        """Under an injected inflation path the deflator must follow THAT path, which is
+        the whole reason it is reported rather than recomputed as (1+i)**years."""
+        from withdrawals import simulate_retirement
+        accts = [_trad_account(1_000_000)]
+        seq = [0.00, 0.10, 0.20, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05]
+        df, _ = simulate_retirement(
+            accts, _base_profile(retirement_age=65, current_age=65, life_expectancy=75),
+            _base_assumptions(inflation_rate=0.03), None, None,
+            inflation_sequence=seq,
+        )
+        assert df["cum_inflation"].iloc[0] == pytest.approx(1.0)
+        assert df["cum_inflation"].iloc[1] == pytest.approx(1.00)
+        assert df["cum_inflation"].iloc[2] == pytest.approx(1.10)
+        assert df["cum_inflation"].iloc[3] == pytest.approx(1.10 * 1.20)
+
+
+class TestMaxWealthObjective:
+    """`max_wealth` maximizes terminal wealth SUBJECT TO funding the stated need."""
+
+    def test_balanced_prefers_spending_max_wealth_prefers_wealth(self):
+        """The two objectives must actually disagree where the plan over-delivers against
+        the need, as an SWR or guardrails draw does: balanced counts the extra spending
+        at 1.0 and the forgone wealth at only `legacy_weight`, so it takes the spending;
+        max_wealth sees the need met either way and takes the wealth."""
+        from optimizer import _score
+        spender = _needs_df(need=50_000, delivered=90_000, final_wealth=100_000)
+        saver = _needs_df(need=50_000, delivered=50_000, final_wealth=600_000)
+        # +$120k of spending vs. +$500k of wealth credited at 20c = +$100k. Spending wins.
+        assert _score(spender, {}, 0.20, "balanced") > _score(saver, {}, 0.20, "balanced")
+        # Both fund the need, so only terminal wealth counts.
+        assert _score(saver, {}, 0.20, "max_wealth") > _score(spender, {}, 0.20, "max_wealth")
+        # ...and the disagreement is driven by the weight, not the fixture: crediting
+        # legacy fully would flip balanced over to the saver too.
+        assert _score(saver, {}, 1.0, "balanced") > _score(spender, {}, 1.0, "balanced")
+
+    def test_max_wealth_score_is_exactly_terminal_wealth_when_needs_are_met(self):
+        from optimizer import _score
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=1_234_567)
+        assert _score(df, {}, 0.20, "max_wealth") == pytest.approx(1_234_567)
+
+    def test_legacy_weight_cannot_change_the_max_wealth_ranking(self):
+        """Terminal wealth IS the objective, so the weight must be inert — if it leaked in,
+        the recommendation would still depend on an arbitrary dial."""
+        from optimizer import _score
+        a = _needs_df(need=50_000, delivered=50_000, final_wealth=400_000)
+        b = _needs_df(need=50_000, delivered=50_000, final_wealth=900_000)
+        for w in (0.0, 0.05, 0.20, 0.50, 1.0):
+            assert _score(a, {}, w, "max_wealth") < _score(b, {}, w, "max_wealth")
+            assert _score(b, {}, w, "max_wealth") == pytest.approx(900_000)
+
+    def test_shortfall_outranks_a_large_legacy_gain(self):
+        """The constraint must actually bind: a plan that starves the retiree to leave a
+        bigger estate has to lose, which the pre-change objective did not guarantee."""
+        from optimizer import _score
+        starved = _needs_df(need=50_000, delivered=20_000, final_wealth=5_000_000)
+        funded = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        assert (_score(funded, _needs_summary(funded), 0.20, "max_wealth")
+                > _score(starved, _needs_summary(starved), 0.20, "max_wealth"))
+
+    def test_wealth_cannot_be_bought_with_shortfall_at_any_scale(self):
+        """The depletion term scales with the plan's OWN wealth, so inflating the estate
+        inflates the penalty with it — a starved plan can never out-bid a funded one by
+        simply being bigger. This is what makes the need a constraint and not a price."""
+        from optimizer import _score
+        funded = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        funded_score = _score(funded, _needs_summary(funded), 0.20, "max_wealth")
+        for estate in (2_000_000, 10_000_000, 100_000_000, 1_000_000_000):
+            starved = _needs_df(need=50_000, delivered=20_000, final_wealth=estate)
+            assert _score(starved, _needs_summary(starved), 0.20, "max_wealth") < funded_score, estate
+
+    def test_among_infeasible_plans_the_smaller_shortfall_wins(self):
+        """Not a hard constraint: the search needs a gradient out of the infeasible region."""
+        from optimizer import _score
+        near = _needs_df(need=50_000, delivered=48_000, final_wealth=0.0)
+        far = _needs_df(need=50_000, delivered=20_000, final_wealth=0.0)
+        assert (_score(near, _needs_summary(near), 0.20, "max_wealth")
+                > _score(far, _needs_summary(far), 0.20, "max_wealth"))
+
+    def test_shortfall_price_is_the_documented_aversion(self):
+        from optimizer import _score, SHORTFALL_AVERSION
+        met = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        miss = _needs_df(need=50_000, delivered=[50_000, 40_000, 50_000],
+                         final_wealth=1_000_000)
+        # One $10k miss. Scores differ by aversion x shortfall, plus the depletion penalty
+        # the miss also triggers (so the gap is at least the priced shortfall).
+        gap = (_score(met, _needs_summary(met), 0.20, "max_wealth")
+               - _score(miss, _needs_summary(miss), 0.20, "max_wealth"))
+        assert gap >= SHORTFALL_AVERSION * 10_000 - 1.0
+
+    def test_summary_shortfall_is_preferred_over_the_column(self):
+        """_score reads the engine's own aggregate when present."""
+        from optimizer import _score
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        plain = _score(df, {}, 0.20, "max_wealth")
+        with_summary = _score(df, {"lifetime_spending_shortfall": 4_000.0}, 0.20, "max_wealth")
+        assert with_summary < plain
+
+    def test_unknown_objective_falls_back_to_balanced(self):
+        """A typo must not silently change what is being optimized."""
+        from optimizer import _score
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        assert _score(df, {}, 0.20, "maxwealth") == _score(df, {}, 0.20, "balanced")
+        assert _score(df, {}, 0.20, "") == _score(df, {}, 0.20, "balanced")
+
+    def test_default_objective_is_unchanged(self):
+        """Library default stays "balanced" so existing callers are untouched."""
+        from optimizer import _score
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=1_000_000)
+        assert _score(df, {}, 0.20) == _score(df, {}, 0.20, "balanced")
+
+
+class TestComputeSpendingNeeds:
+    def test_reports_need_funding_and_surplus_wealth(self):
+        from optimizer import compute_spending_needs
+        nd = compute_spending_needs(_needs_df(need=50_000, delivered=50_000,
+                                              final_wealth=600_000))
+        assert nd["basis"] == "after_tax"
+        assert nd["needs_met"] is True
+        assert nd["lifetime_need"] == pytest.approx(150_000)
+        assert nd["lifetime_funded"] == pytest.approx(150_000)
+        assert nd["lifetime_shortfall"] == pytest.approx(0.0)
+        assert nd["coverage_ratio"] == pytest.approx(1.0)
+        assert nd["terminal_wealth"] == pytest.approx(600_000)
+        assert nd["wealth_to_need_years"] == pytest.approx(12.0)
+
+    def test_locates_the_shortfall_in_time_and_size(self):
+        from optimizer import compute_spending_needs
+        nd = compute_spending_needs(_needs_df(
+            need=50_000, delivered=[50_000, 30_000, 10_000], final_wealth=0.0))
+        assert nd["needs_met"] is False
+        assert nd["years_short"] == 2
+        assert nd["first_short_age"] == 66
+        assert nd["lifetime_shortfall"] == pytest.approx(60_000)
+        assert nd["worst_year_shortfall"] == pytest.approx(40_000)
+        assert nd["worst_year_age"] == 67
+        assert nd["coverage_ratio"] == pytest.approx(90_000 / 150_000)
+
+    def test_real_figures_are_deflated_by_the_realized_path(self):
+        from optimizer import compute_spending_needs
+        # Nominal need rises with inflation; the real need is therefore flat.
+        nd = compute_spending_needs(_needs_df(
+            need=[50_000, 55_000, 60_500], delivered=[50_000, 55_000, 60_500],
+            final_wealth=121_000, cum_infl=[1.0, 1.1, 1.21]))
+        assert nd["need_first_year_real"] == pytest.approx(50_000)
+        assert nd["need_last_year_real"] == pytest.approx(50_000)
+        assert nd["terminal_wealth_real"] == pytest.approx(100_000)
+        assert nd["need_last_year"] == pytest.approx(60_500)
+
+    def test_needs_met_tolerates_sub_dollar_solver_residue(self):
+        """The engine now zeroes sub-$1 residue itself, so this guards the defence rather
+        than engine output: handed a frame that still carries binary-search noise (an older
+        saved result, or a frame built by hand), needs_met must not call the plan a failure
+        over fractions of a dollar."""
+        from optimizer import compute_spending_needs
+        df = _needs_df(need=50_000, delivered=[49_999.6, 49_999.5, 49_999.8],
+                       final_wealth=100_000)
+        assert df["spending_shortfall"].sum() > 0        # residue really is present
+        assert df["spending_shortfall"].max() < 1.0
+        nd = compute_spending_needs(df)
+        assert nd["needs_met"] is True
+        assert nd["years_short"] == 0
+        assert nd["first_short_age"] is None
+        # ...but a real miss of more than a dollar is still a miss.
+        df2 = _needs_df(need=50_000, delivered=[50_000, 49_990, 50_000], final_wealth=0.0)
+        assert compute_spending_needs(df2)["needs_met"] is False
+
+    def test_real_base_is_retirement_year_without_a_profile(self):
+        from optimizer import compute_spending_needs
+        nd = compute_spending_needs(_needs_df(need=50_000, delivered=50_000,
+                                              final_wealth=0.0))
+        assert nd["real_base_age"] == 65
+        assert nd["need_first_year_real"] == pytest.approx(50_000)
+
+    def test_profile_extends_the_deflator_back_to_today(self):
+        """Without this, "real" means retirement-year dollars, not today's — a 6%
+        overstatement for someone retiring in 2 years and ~80% for 20 years out."""
+        from optimizer import compute_spending_needs
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=121_000)
+        prof = _base_profile(current_age=45, retirement_age=65)
+        assum = _base_assumptions(inflation_rate=0.03)
+        nd = compute_spending_needs(df, None, prof, assum)
+        assert nd["real_base_age"] == 45
+        factor = 1.03 ** 20
+        assert nd["need_first_year_real"] == pytest.approx(50_000 / factor)
+        assert nd["terminal_wealth_real"] == pytest.approx(121_000 / factor)
+        # The unextended version is the full 20 years of inflation higher.
+        plain = compute_spending_needs(df)
+        assert plain["need_first_year_real"] / nd["need_first_year_real"] == pytest.approx(factor)
+
+    def test_already_retired_plan_needs_no_extension(self):
+        from optimizer import compute_spending_needs
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=0.0)
+        prof = _base_profile(current_age=70, retirement_age=65)   # retired 5 years ago
+        nd = compute_spending_needs(df, None, prof, _base_assumptions())
+        assert nd["real_base_age"] == 70
+        assert nd["need_first_year_real"] == pytest.approx(50_000)
+
+    def test_first_year_real_need_round_trips_the_entered_target(self):
+        """End-to-end through the real engine: the figure shown to the user must be the
+        number they typed, which is the whole point of basing real dollars at today."""
+        from withdrawals import simulate_retirement
+        from optimizer import compute_spending_needs
+        prof = _base_profile(current_age=55, retirement_age=65, life_expectancy=80)
+        assum = _base_assumptions(spending_mode="fixed", annual_spending_target=72_000,
+                                  inflation_rate=0.03)
+        df, summary = simulate_retirement([_trad_account(3_000_000)], prof, assum, None, None)
+        nd = compute_spending_needs(df, summary, prof, assum)
+        assert nd["real_base_age"] == 55
+        assert nd["need_first_year_real"] == pytest.approx(72_000, rel=1e-6)
+        # Constant-real spending: the final year's real need matches the first.
+        assert nd["need_last_year_real"] == pytest.approx(72_000, rel=1e-6)
+
+    def test_swr_mode_reports_the_gross_draw_basis(self):
+        from optimizer import compute_spending_needs
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=0.0)
+        df["net_spending_target"] = None     # SWR: engine states no net target
+        nd = compute_spending_needs(df)
+        assert nd["basis"] == "gross_draw"
+        # spending_target is 1.2x the net figure in the fixture.
+        assert nd["lifetime_need"] == pytest.approx(180_000)
+
+    def test_mixed_basis_is_flagged_not_silently_blended(self):
+        from optimizer import compute_spending_needs
+        df = _needs_df(need=50_000, delivered=50_000, final_wealth=0.0)
+        df.loc[1, "net_spending_target"] = None   # one SWR year among override years
+        nd = compute_spending_needs(df)
+        assert nd["basis"] == "mixed"
+        # Year 1 falls back to its gross figure (60,000), the others stay net.
+        assert nd["lifetime_need"] == pytest.approx(50_000 + 60_000 + 50_000)
+
+    def test_empty_frame_is_safe(self):
+        import pandas as pd
+        from optimizer import compute_spending_needs
+        nd = compute_spending_needs(pd.DataFrame())
+        assert nd["basis"] == "none"
+        assert nd["needs_met"] is False
+        assert nd["years"] == 0
+
+    def test_funding_breakdown_reconciles_exactly_on_a_real_simulation(self):
+        """inflow - taxes - healthcare - reinvested surplus == the need actually funded.
+        If this drifts, the funding table in the app is lying about where money came from."""
+        from withdrawals import simulate_retirement
+        from optimizer import compute_spending_needs
+        accts = [_trad_account(1_200_000), _taxable_account(400_000, 250_000),
+                 _bank_account(80_000), _roth_account(300_000)]
+        df, summary = simulate_retirement(
+            accts,
+            _base_profile(retirement_age=65, current_age=65, life_expectancy=85,
+                          pre_medicare_healthcare=12_000, post_medicare_healthcare=6_000),
+            _base_assumptions(spending_mode="fixed", annual_spending_target=70_000),
+            None, None,
+        )
+        nd = compute_spending_needs(df, summary)
+        inflow = sum(nd["funding"].values())
+        overhead = (nd["overhead"]["taxes"] + nd["overhead"]["healthcare"]
+                    + nd["overhead"]["surplus_reinvested"])
+        assert inflow - overhead == pytest.approx(nd["lifetime_funded"], abs=1.0)
+
+
+class TestOptimizerNeedsIntegration:
+    def _plan(self, **assum):
+        accts = [_trad_account(900_000), _taxable_account(300_000, 200_000),
+                 _bank_account(60_000), _roth_account(150_000)]
+        prof = _base_profile(retirement_age=65, current_age=65, life_expectancy=82)
+        return accts, prof, _base_assumptions(**assum)
+
+    def test_every_surfaced_result_carries_a_needs_calculation(self):
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=55_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=6, seed=3,
+                          objective="max_wealth")
+        assert r["objective"] == "max_wealth"
+        for key in ("baseline_result", "best_result"):
+            assert r[key]["needs"]["years"] > 0
+            assert r[key]["needs"]["basis"] == "after_tax"
+        for res in r["top_results"]:
+            assert "needs" in res
+
+    def test_needs_are_attached_under_the_balanced_objective_too(self):
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=55_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=4, seed=3)
+        assert r["objective"] == "balanced"
+        assert r["best_result"]["needs"]["years"] > 0
+
+    def test_max_wealth_best_score_equals_its_reported_terminal_wealth(self):
+        """The score becomes a readable dollar figure in this mode — the balanced score
+        damps the same gain by legacy_weight, which understated it ~5x at the 20% default."""
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=55_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=8, seed=3,
+                          objective="max_wealth")
+        best = r["best_result"]
+        if best["needs"]["needs_met"]:
+            assert best["score"] == pytest.approx(best["needs"]["terminal_wealth"], rel=1e-9)
+
+    def test_v2_accepts_the_objective_and_attaches_needs(self):
+        from optimizer_v2 import run_optimizer_v2
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=55_000)
+        r = run_optimizer_v2(accts, prof, assum, None, None, n_iterations=6, seed=3,
+                             objective="max_wealth")
+        assert r["objective"] == "max_wealth"
+        assert r["best_result"]["needs"]["years"] > 0
+
+    def test_v2_actually_ranks_by_the_objective_it_was_handed(self):
+        """Teeth, not plumbing: the echoed "objective" key and the attached needs both
+        come from the returned dict, so they stay right even if `objective` never reaches
+        _score. Pin the SCORE itself — under max_wealth it must equal the plan's terminal
+        wealth, which the balanced blend (spending + 0.2 x wealth) cannot coincide with."""
+        from optimizer_v2 import run_optimizer_v2
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=45_000)
+        r = run_optimizer_v2(accts, prof, assum, None, None, n_iterations=8, seed=4,
+                             legacy_weight=0.20, objective="max_wealth")
+        for key in ("best_result", "baseline_result"):
+            res = r[key]
+            if res["needs"]["needs_met"]:
+                assert res["score"] == pytest.approx(
+                    res["needs"]["terminal_wealth"], rel=1e-9), key
+        # And the balanced run on the same inputs must score differently (it adds
+        # lifetime spending), proving the argument is what moved the number.
+        rb = run_optimizer_v2(accts, prof, assum, None, None, n_iterations=8, seed=4,
+                              legacy_weight=0.20, objective="balanced")
+        assert rb["baseline_result"]["score"] != pytest.approx(
+            r["baseline_result"]["score"], rel=1e-6)
+
+    def test_v1_baseline_score_is_terminal_wealth_under_max_wealth(self):
+        """The v1 counterpart of the above — the baseline is scored on a separate code
+        path (_evaluate_across_band) from the trial loop."""
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=45_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=4, seed=4,
+                          legacy_weight=0.20, objective="max_wealth")
+        base = r["baseline_result"]
+        if base["needs"]["needs_met"]:
+            assert base["score"] == pytest.approx(base["needs"]["terminal_wealth"], rel=1e-9)
+
+    def test_tax_smoothing_path_also_attaches_needs(self):
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=55_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=4, seed=3,
+                          conversion_objective="tax_smoothing")
+        assert r["best_result"]["needs"]["years"] > 0
+
+    def test_needs_constrained_run_never_recommends_a_starved_plan_over_a_funded_one(self):
+        """End-to-end: with an affordable target, the winning plan must fund every year."""
+        from optimizer import run_optimizer
+        accts, prof, assum = self._plan(spending_mode="fixed", annual_spending_target=45_000)
+        r = run_optimizer(accts, prof, assum, None, None, n_iterations=25, seed=5,
+                          objective="max_wealth")
+        assert r["best_result"]["needs"]["needs_met"] is True
+        assert r["best_result"]["summary"].get("portfolio_depleted_age") is None
+
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestAccumulationTotalReturn:
+    """The return rate is capital appreciation ONLY (app.py:406 label, the Accounts tab's
+    "Total Return = Return Rate + Qual. Div Yield + Ord. Income Yield" column, and
+    docs/research/prompt.md:828,835). The dividend and interest yields are therefore real
+    cash the account distributes, and during accumulation a saver reinvests them.
+
+    Accumulation used to tax that income and then throw it away: the balance grew at the
+    price rate and the distribution was never credited to the balance or the basis. The
+    retirement engine has always read the convention correctly (the yield funds spending,
+    and anything not needed is reinvested via _reinvest_surplus), so the two phases
+    disagreed about what the same input meant. These tests pin the convention down.
+    """
+
+    @staticmethod
+    def _accumulate(yrs, rate=0.065, qd=0.015, oi=0.005, start=1_000_000.0,
+                    deduct=False, extra=None, accts=None):
+        from projections import project_accumulation
+        acct = _taxable_account(balance=start, basis=start)
+        acct.update({
+            "return_rate": rate, "use_global_return_rate": True,
+            "qualified_dividend_yield": qd, "ordinary_income_yield": oi,
+        })
+        if extra:
+            acct.update(extra)
+        p = _base_profile(current_age=65 - yrs, retirement_age=65, current_income=250_000)
+        a = _base_assumptions(
+            retirement_return_rate=rate, inflation_rate=0.03,
+            deduct_accumulation_tax_drag=deduct,
+        )
+        df, final = project_accumulation(accts if accts is not None else [acct], p, a)
+        return df, final
+
+    def test_taxable_account_earns_its_advertised_total_return(self):
+        """A no-contribution taxable account must compound at rate + yields exactly.
+
+        This is the figure the Accounts tab prints as the account's "full expected annual
+        return". Before the fix it compounded at the bare price rate, so a 30-year holder
+        of a 1.5%/0.5%-yielding fund ended ~66% below the advertised sleeve.
+        """
+        rate, qd, oi = 0.065, 0.015, 0.005
+        advertised = rate + qd + oi
+        for yrs in (1, 5, 10, 30):
+            df, _ = self._accumulate(yrs, rate=rate, qd=qd, oi=oi)
+            end = float(df[df["age"] == 65]["balance"].iloc[0])
+            realized = (end / 1_000_000.0) ** (1 / yrs) - 1
+            assert abs(realized - advertised) < 1e-9, (
+                f"{yrs}y: realized {realized:.6%} != advertised {advertised:.6%}"
+            )
+
+    def test_zero_yield_account_earns_exactly_the_price_rate(self):
+        """Control: with no yield there is nothing to reinvest, so nothing changed."""
+        df, _ = self._accumulate(30, rate=0.065, qd=0.0, oi=0.0)
+        end = float(df[df["age"] == 65]["balance"].iloc[0])
+        assert abs((end / 1_000_000.0) ** (1 / 30) - 1 - 0.065) < 1e-9
+
+    def test_reinvested_distributions_step_basis_up(self):
+        """Reinvested dividends are after-tax money going back in, so they raise basis.
+
+        Leaving basis flat charged LTCG in retirement on income that had already been taxed
+        as a dividend during accumulation — the same dollars taxed twice.
+        """
+        yrs = 30
+        df, _ = self._accumulate(yrs)
+        last = df[df["age"] == 65].iloc[0]
+        rows = df[df["age"] < 65]
+        reinvested = float(rows["income_reinvested"].sum())
+        assert reinvested > 0
+        # Basis starts at the full balance here, so it must rise by exactly what went back in.
+        assert abs(float(last["basis"]) - (1_000_000.0 + reinvested)) < 1e-6
+        # And the distribution is what was actually credited, not a separate figure.
+        assert abs(reinvested - float(rows["passive_income"].sum())) < 1e-6
+
+    def test_distribution_is_credited_net_when_its_tax_is_deducted(self):
+        """With the drag deducted the tax comes out of the income, not out of principal.
+
+        Realized return must then sit strictly between the price rate (the whole
+        distribution lost) and the advertised total return (no tax at all).
+        """
+        rate, qd, oi = 0.065, 0.015, 0.005
+        df, _ = self._accumulate(30, rate=rate, qd=qd, oi=oi, deduct=True)
+        end = float(df[df["age"] == 65]["balance"].iloc[0])
+        realized = (end / 1_000_000.0) ** (1 / 30) - 1
+        assert rate < realized < rate + qd + oi
+        rows = df[df["age"] < 65]
+        net = float(rows["passive_income"].sum()) - float(rows["tax_drag"].sum())
+        assert abs(float(rows["income_reinvested"].sum()) - net) < 1e-6
+
+    def test_final_year_snapshot_reinvests_nothing(self):
+        """The retirement_age row is a hand-off snapshot; the retirement engine computes
+        that year's distribution itself, so crediting it here would double-count it."""
+        df, _ = self._accumulate(10)
+        final = df[df["age"] == 65].iloc[0]
+        assert float(final["passive_income"]) > 0
+        assert float(final["income_reinvested"]) == 0.0
+
+    def test_reit_distributions_are_reinvested_too(self):
+        """REITs are excluded from the contribution block but still distribute cash."""
+        from projections import project_accumulation
+        reit = _taxable_account(balance=500_000, basis=500_000, name="REIT")
+        reit.update({
+            "id": "reit1", "type": "reit", "return_rate": 0.04,
+            "use_global_return_rate": False,
+            "qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.06,
+        })
+        p = _base_profile(current_age=55, retirement_age=65, current_income=250_000)
+        df, _ = project_accumulation([reit], p, _base_assumptions(retirement_return_rate=0.04))
+        end = float(df[df["age"] == 65]["balance"].iloc[0])
+        assert abs((end / 500_000.0) ** (1 / 10) - 1 - 0.10) < 1e-9
+
+    def test_rental_income_does_not_compound_inside_the_property(self):
+        """Rent is cash. It cannot buy more of the house that produced it, so it must land
+        in a taxable/bank account and grow at that account's rate, not the property's."""
+        from projections import project_accumulation
+        rental = {
+            "id": "r1", "name": "Duplex", "type": "rental_property",
+            "balance": 600_000, "basis": 300_000,
+            "annual_contribution": 0.0, "contribution_growth_rate": 0.0,
+            "return_rate": 0.03, "use_global_return_rate": False,
+            "employer_match_percent": 0.0, "employer_match_limit": 0.0,
+            "qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.0,
+            "net_annual_rental_income": 24_000.0, "withdraw_priority": "normal",
+        }
+        broker = _taxable_account(balance=100_000, basis=100_000)
+        broker.update({"qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.0,
+                       "return_rate": 0.065, "use_global_return_rate": False})
+        p = _base_profile(current_age=55, retirement_age=65, current_income=250_000)
+        df, final = project_accumulation([rental, broker], p, _base_assumptions())
+        prop = float(df[(df["age"] == 65) & (df["account_name"] == "Duplex")]["balance"].iloc[0])
+        brok = float(df[(df["age"] == 65) & (df["account_name"] == "Brokerage")]["balance"].iloc[0])
+        # The property appreciates at its own rate and nothing else.
+        assert abs(prop - 600_000 * 1.03 ** 10) < 1e-6
+        # The rent shows up in the brokerage, which has no yield of its own.
+        assert brok > 100_000 * 1.065 ** 10 + 1.0
+
+    def test_rental_income_placement_is_independent_of_account_order(self):
+        """Guards the pooled-then-placed design: depositing rent mid-pass would land in an
+        account whose start-of-year snapshot had already been taken, making the whole
+        projection depend on the order of accounts in a scenario file."""
+        from projections import project_accumulation
+        def build():
+            rental = {
+                "id": "r1", "name": "Duplex", "type": "rental_property",
+                "balance": 600_000, "basis": 300_000,
+                "annual_contribution": 0.0, "contribution_growth_rate": 0.0,
+                "return_rate": 0.03, "use_global_return_rate": False,
+                "employer_match_percent": 0.0, "employer_match_limit": 0.0,
+                "qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.0,
+                "net_annual_rental_income": 24_000.0, "withdraw_priority": "normal",
+            }
+            broker = _taxable_account(balance=100_000, basis=100_000)
+            broker.update({"return_rate": 0.065, "use_global_return_rate": False})
+            return rental, broker
+        p = _base_profile(current_age=55, retirement_age=65, current_income=250_000)
+        a = _base_assumptions()
+        r1, b1 = build()
+        df_a, _ = project_accumulation([r1, b1], p, a)
+        r2, b2 = build()
+        df_b, _ = project_accumulation([b2, r2], p, a)
+        tot_a = float(df_a[df_a["age"] == 65]["balance"].sum())
+        tot_b = float(df_b[df_b["age"] == 65]["balance"].sum())
+        assert abs(tot_a - tot_b) < 1e-6, f"order changed the result: {tot_a} vs {tot_b}"
+
+    def test_unplaceable_rent_is_reported_not_silently_credited(self):
+        """A rental-only plan has nowhere to put the rent. It must be reported as not
+        reinvested rather than leaving the row claiming cash that went nowhere."""
+        from projections import project_accumulation
+        rental = {
+            "id": "r1", "name": "Duplex", "type": "rental_property",
+            "balance": 600_000, "basis": 300_000,
+            "annual_contribution": 0.0, "contribution_growth_rate": 0.0,
+            "return_rate": 0.03, "use_global_return_rate": False,
+            "employer_match_percent": 0.0, "employer_match_limit": 0.0,
+            "qualified_dividend_yield": 0.0, "ordinary_income_yield": 0.0,
+            "net_annual_rental_income": 24_000.0, "withdraw_priority": "normal",
+        }
+        p = _base_profile(current_age=55, retirement_age=65, current_income=250_000)
+        df, _ = project_accumulation([rental], p, _base_assumptions())
+        assert float(df["passive_income"].sum()) > 0
+        assert float(df["income_reinvested"].sum()) == 0.0
+        end = float(df[df["age"] == 65]["balance"].iloc[0])
+        assert abs(end - 600_000 * 1.03 ** 10) < 1e-6
+
+    def test_money_is_conserved_across_the_accumulation_phase(self):
+        """Closing balance = opening + growth + contributions + reinvested distributions.
+        Nothing appears from nowhere and nothing is destroyed."""
+        from projections import project_accumulation
+        acct = _taxable_account(balance=400_000, basis=400_000)
+        acct.update({"return_rate": 0.065, "use_global_return_rate": True,
+                     "qualified_dividend_yield": 0.015, "ordinary_income_yield": 0.005,
+                     "annual_contribution": 20_000.0})
+        p = _base_profile(current_age=45, retirement_age=65, current_income=250_000)
+        a = _base_assumptions(retirement_return_rate=0.065)
+        df, _ = project_accumulation([acct], p, a)
+        bal, basis, contrib = 400_000.0, 400_000.0, 20_000.0
+        for _ in range(20):
+            dist = bal * 0.02
+            bal = bal * 1.065 + contrib + dist
+            basis += contrib + dist
+        end = df[df["age"] == 65].iloc[0]
+        assert abs(float(end["balance"]) - bal) < 1e-6
+        assert abs(float(end["basis"]) - basis) < 1e-6

@@ -158,32 +158,234 @@ def _sample_strategy(profile: dict, accounts: list, rng: random.Random) -> tuple
     return withdrawal_strategy, rc, annual_rebalance_gain
 
 
-def _score(ret_df: pd.DataFrame, summary: dict, legacy_weight: float) -> float:
+# Objectives the optimizer can rank on. Anything unrecognized falls back to "balanced"
+# (fail-safe: a typo in a saved scenario must not silently change what is being optimized).
+OBJECTIVES = ("balanced", "max_wealth")
+
+# In "max_wealth" mode, spending needs are a CONSTRAINT, not a term to be traded off.
+# A hard constraint is wrong for a stochastic search, though: it makes every infeasible
+# plan score identically, so the search gets no gradient telling it which direction is
+# less infeasible. Instead a dollar of unmet need is priced far above a dollar of legacy —
+# which is also simply true for a retiree, who cannot eat their bequest. At 25:1 a
+# $10k/yr miss over 20 years ($200k) costs $5M of scored legacy, so any solvent plan
+# outranks any starved one at realistic plan sizes, while the search still prefers a
+# smaller miss to a bigger one.
+SHORTFALL_AVERSION = 25.0
+
+
+def _lifetime_shortfall(ret_df: pd.DataFrame, summary: dict) -> float:
+    """Total dollars of spending need the plan failed to deliver, over the whole plan."""
+    if summary and "lifetime_spending_shortfall" in summary:
+        return float(summary.get("lifetime_spending_shortfall") or 0.0)
+    if ret_df is not None and not ret_df.empty and "spending_shortfall" in ret_df.columns:
+        return float(ret_df["spending_shortfall"].sum())
+    return 0.0
+
+
+def _score(ret_df: pd.DataFrame, summary: dict, legacy_weight: float,
+           objective: str = "balanced") -> float:
     """
     Score a simulation result. Higher is better.
 
-    Objective: maximize lifetime after-tax spending net of healthcare,
-    penalize taxes, reward final portfolio value (legacy), hard-penalize depletion.
+    Two objectives:
+
+    "balanced" (default) — maximize lifetime after-tax spending net of healthcare, plus
+    a weighted terminal (tax-adjusted) legacy. A dollar spent is worth 1.0 and a dollar
+    left is worth `legacy_weight`, so this actively trades legacy for spending; it suits
+    a user asking "how much can this plan support?"
+
+    "max_wealth" — maximize terminal tax-adjusted wealth SUBJECT TO funding the stated
+    spending need every year. Spending is no longer a reward, so the only way to score
+    higher is to end with more money, and the only thing stopping the search from
+    starving the plan to do it is the shortfall price (see SHORTFALL_AVERSION). This
+    suits a user whose spending is a requirement rather than a dial, and it makes
+    `legacy_weight` irrelevant: terminal wealth IS the objective, and scaling an
+    objective by a constant cannot change which plan wins.
+
+    Taxes are deliberately NOT subtracted as a separate term. They are already fully
+    reflected: every dollar of tax reduces `actual_after_tax_net` in the year it is paid,
+    and reduces `tax_adj_total_portfolio` through the compounding it forgoes. The former
+    `- lifetime_taxes * 0.30` charged them a THIRD time, which quietly redefined the
+    objective as tax minimization rather than after-tax wealth maximization — and inverted
+    real recommendations. On `test_trad_heavy_conversions` it preferred a fill-to-10% Roth
+    conversion that produced identical lifetime spending and $54,675 LESS after-tax legacy,
+    purely because it cut lifetime tax by $107k. Minimizing tax is not the goal; ending up
+    with more money is.
     """
     if ret_df is None or ret_df.empty:
         return float("-inf")
 
     lifetime_spending = float(ret_df["actual_after_tax_net"].sum())
-    lifetime_taxes = float(ret_df["total_tax"].sum())
     final_portfolio = float(
         ret_df["tax_adj_total_portfolio"].iloc[-1]
         if "tax_adj_total_portfolio" in ret_df.columns
         else ret_df["total_portfolio"].iloc[-1]
     )
-    depleted = summary.get("portfolio_depleted_age") is not None
-    depletion_penalty = 1_000_000.0 if depleted else 0.0
+
+    # Depletion penalty: scale-invariant and severity-aware. A flat $1,000,000 was
+    # catastrophic for a $500k plan yet rounding error for a $30M one, and it scored
+    # running dry at 85 exactly the same as running dry at 94. Scale the penalty to the
+    # plan's own magnitude and make it bite harder the earlier the plan fails, so it always
+    # dominates any wealth difference between a solvent and an insolvent plan.
+    depletion_penalty = 0.0
+    depleted_age = summary.get("portfolio_depleted_age")
+    if depleted_age is not None:
+        first_age = float(ret_df["age"].iloc[0])
+        last_age = float(ret_df["age"].iloc[-1])
+        horizon = max(1.0, last_age - first_age)
+        years_short = min(horizon, max(0.0, last_age - float(depleted_age)))
+        scale = max(abs(lifetime_spending), abs(final_portfolio), 1.0)
+        depletion_penalty = scale * (0.5 + 1.5 * years_short / horizon)
+
+    if objective not in OBJECTIVES:
+        objective = "balanced"
+
+    if objective == "max_wealth":
+        return (
+            final_portfolio
+            - SHORTFALL_AVERSION * _lifetime_shortfall(ret_df, summary)
+            - depletion_penalty
+        )
 
     return (
         lifetime_spending
-        - lifetime_taxes * 0.30
         + final_portfolio * legacy_weight
         - depletion_penalty
     )
+
+
+def compute_spending_needs(ret_df: pd.DataFrame, summary: Optional[dict] = None,
+                           profile: Optional[dict] = None,
+                           assumptions: Optional[dict] = None) -> dict:
+    """Spending need vs. what the plan actually delivered, and the wealth accumulated
+    on top of it. This is the "needs" half of "maximum wealth GIVEN spending needs":
+    the optimizer's objective is only meaningful alongside the constraint it respected.
+
+    The need is read in whichever basis the engine states it:
+      * fixed-net / override years -> `net_spending_target`, an AFTER-tax, after-healthcare
+        figure (pocket money), compared against `actual_after_tax_net`;
+      * SWR years -> `spending_target`, the GROSS portfolio draw (the 4%-rule convention
+        is gross of tax), compared against what the withdrawal cascade could raise.
+    Mixing the two would compare after-tax dollars to pre-tax ones, so `basis` says which
+    is in force and every figure in the dict is on that basis.
+
+    Real figures are deflated by the engine's realized `cum_inflation` path, so they stay
+    correct under a stochastic inflation sequence. That path starts at 1.0 in the first
+    SIMULATED year, which is retirement — not today. Pass `profile` and `assumptions` and
+    the deflator is extended back over the accumulation years as well, using the same
+    `(1 + inflation) ** years_to_retirement` factor `simulate_retirement` uses to grow the
+    target forward, so the real figures come out in today's dollars and the first-year need
+    reads back as the number the user actually typed. `real_base_age` says which it is.
+    Without them the real figures are in retirement-year dollars — a 6% overstatement for
+    someone retiring in 2 years, 80% for someone retiring in 20.
+    """
+    empty = {
+        "basis": "none", "years": 0, "needs_met": False,
+        "need_first_year": 0.0, "need_last_year": 0.0,
+        "need_first_year_real": 0.0, "need_last_year_real": 0.0,
+        "lifetime_need": 0.0, "lifetime_need_real": 0.0,
+        "lifetime_funded": 0.0, "lifetime_funded_real": 0.0,
+        "lifetime_shortfall": 0.0, "lifetime_shortfall_real": 0.0,
+        "coverage_ratio": 0.0, "years_short": 0, "first_short_age": None,
+        "worst_year_shortfall": 0.0, "worst_year_age": None,
+        "terminal_wealth": 0.0, "terminal_wealth_real": 0.0,
+        "wealth_to_need_years": 0.0, "real_base_age": None,
+        "funding": {}, "overhead": {},
+    }
+    if ret_df is None or ret_df.empty:
+        return empty
+
+    gross = ret_df["spending_target"].astype(float)
+    net_col = ret_df.get("net_spending_target")
+    have_net = net_col.notna() if net_col is not None else None
+    if have_net is None or not bool(have_net.any()):
+        need, basis = gross, "gross_draw"
+    elif bool(have_net.all()):
+        need, basis = net_col.astype(float), "after_tax"
+    else:
+        # SWR mode with per-year spending overrides: the engine states the need in net
+        # terms for override years and gross terms elsewhere, and computes each year's
+        # shortfall in its own basis. Take each year as stated (so funded = need - short
+        # stays right year by year) and label the total "mixed", because summing after-tax
+        # dollars with pre-tax ones is not a figure anyone should read as one number.
+        need = net_col.where(have_net, gross).astype(float)
+        basis = "mixed"
+
+    short = (ret_df["spending_shortfall"].astype(float)
+             if "spending_shortfall" in ret_df.columns
+             else need * 0.0)
+    funded = (need - short).clip(lower=0.0)
+
+    defl = (ret_df["cum_inflation"].astype(float).replace(0.0, 1.0)
+            if "cum_inflation" in ret_df.columns else need * 0.0 + 1.0)
+
+    # Extend the deflator back through the accumulation years so "real" means today's
+    # dollars rather than retirement-year dollars. Mirrors simulate_retirement's own
+    # grow-forward factor exactly, so the first-year real need equals the entered target.
+    real_base_age = int(ret_df["age"].iloc[0])
+    if profile is not None and assumptions is not None:
+        _cur = profile.get("current_age")
+        _ret = profile.get("retirement_age")
+        if _cur is not None and _ret is not None:
+            _infl = assumptions.get("inflation_rate", 0.03)
+            defl = defl * ((1 + _infl) ** max(0, int(_ret) - int(_cur)))
+            real_base_age = int(_cur)
+
+    short_years = ret_df.loc[short > 1.0, "age"]
+    worst_idx = short.idxmax() if float(short.max()) > 1.0 else None
+
+    def _col(name):
+        return ret_df[name].astype(float) if name in ret_df.columns else need * 0.0
+
+    terminal_col = ("tax_adj_total_portfolio"
+                    if "tax_adj_total_portfolio" in ret_df.columns else "total_portfolio")
+    terminal = float(ret_df[terminal_col].iloc[-1])
+    terminal_real = terminal / float(defl.iloc[-1])
+    need_last_real = float((need / defl).iloc[-1])
+
+    return {
+        "basis": basis,
+        "years": int(len(ret_df)),
+        # Exactly the engine's own test: a year counts as short only above its $1
+        # binary-search tolerance, so a solved fixed-net plan is not reported as failing.
+        "needs_met": int((short > 1.0).sum()) == 0,
+        "need_first_year": float(need.iloc[0]),
+        "need_last_year": float(need.iloc[-1]),
+        "need_first_year_real": float((need / defl).iloc[0]),
+        "need_last_year_real": need_last_real,
+        "lifetime_need": float(need.sum()),
+        "lifetime_need_real": float((need / defl).sum()),
+        "lifetime_funded": float(funded.sum()),
+        "lifetime_funded_real": float((funded / defl).sum()),
+        "lifetime_shortfall": float(short.sum()),
+        "lifetime_shortfall_real": float((short / defl).sum()),
+        "coverage_ratio": (float(funded.sum()) / float(need.sum())) if float(need.sum()) > 0 else 1.0,
+        "years_short": int((short > 1.0).sum()),
+        "first_short_age": int(short_years.iloc[0]) if not short_years.empty else None,
+        "worst_year_shortfall": float(short.max()) if worst_idx is not None else 0.0,
+        "worst_year_age": int(ret_df.loc[worst_idx, "age"]) if worst_idx is not None else None,
+        "terminal_wealth": terminal,
+        "terminal_wealth_real": terminal_real,
+        # How many more years of the FINAL year's need the leftover wealth would cover.
+        # Both figures are nominal end-of-plan dollars, so no deflation is needed.
+        "wealth_to_need_years": (terminal / float(need.iloc[-1])) if float(need.iloc[-1]) > 0 else 0.0,
+        "real_base_age": real_base_age,
+        "funding": {
+            "social_security": float(_col("ss_income").sum()),
+            "rental": float(_col("rental_income").sum()),
+            "investment_income": float(_col("investment_income").sum()),
+            "rmd": float(_col("rmd_amount").sum()),
+            "taxable_withdrawal": float(_col("taxable_withdrawal").sum()),
+            "traditional_withdrawal": float(_col("traditional_withdrawal").sum()),
+            "roth_withdrawal": float(_col("roth_withdrawal").sum()),
+            "bank_withdrawal": float(_col("bank_withdrawal").sum()),
+        },
+        "overhead": {
+            "taxes": float(_col("total_tax").sum()),
+            "healthcare": float(_col("healthcare_cost").sum()),
+            "surplus_reinvested": float(_col("surplus_reinvested").sum()),
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -272,6 +474,23 @@ def _robust_score(scores: list[float], robustness: float) -> float:
     return (1.0 - robustness) * mean + robustness * worst
 
 
+def _attach_needs(run_result: dict, profile: Optional[dict] = None,
+                  assumptions: Optional[dict] = None) -> dict:
+    """Attach the needs calculation to every result a run surfaces, so the strategy and
+    the need it was required to fund are always read together. `best_result` is usually
+    the same object as `top_results[0]`, hence the idempotence guard."""
+    seen: list[int] = []
+    candidates = [run_result.get("baseline_result"), run_result.get("best_result")]
+    candidates += list(run_result.get("top_results") or [])
+    for r in candidates:
+        if not isinstance(r, dict) or id(r) in seen:
+            continue
+        seen.append(id(r))
+        r.setdefault("needs", compute_spending_needs(
+            r.get("ret_df"), r.get("summary"), profile, assumptions))
+    return run_result
+
+
 def _point_metrics(ret_df: pd.DataFrame, summary: dict) -> dict:
     """Interpretable dollar outcomes for one band point (for display, not ranking)."""
     if ret_df is None or ret_df.empty:
@@ -294,6 +513,7 @@ def _evaluate_across_band(
     legacy_weight: float,
     robustness: float,
     center_idx: int,
+    objective: str = "balanced",
 ) -> tuple[float, list[float], list[dict], pd.DataFrame, dict]:
     """Simulate a strategy under each return-band variant.
 
@@ -308,7 +528,7 @@ def _evaluate_across_band(
     center_summary: dict = {}
     for i, accts in enumerate(account_variants):
         df, summ = simulate_retirement(accts, profile, trial_assumptions, rc, spending_overrides)
-        scores.append(_score(df, summ, legacy_weight))
+        scores.append(_score(df, summ, legacy_weight, objective))
         band_metrics.append(_point_metrics(df, summ))
         if i == center_idx:
             center_df, center_summary = df, summ
@@ -405,6 +625,7 @@ def compute_fill_rate_curve(
     spending_overrides: Optional[dict],
     legacy_weight: float,
     rates: Optional[list[float]] = None,
+    objective: str = "balanced",
 ) -> dict:
     """Sweep the conversion fill-to marginal-rate ceiling and score each on the user's
     TOTAL after-tax outcome (full simulation at real returns — so RMD avoidance, the
@@ -429,7 +650,7 @@ def compute_fill_rate_curve(
         _lstate = float(df["state_tax"].sum()) if not df.empty and "state_tax" in df.columns else 0.0
         curve.append({
             "rate": br,
-            "score": _score(df, summ, legacy_weight),
+            "score": _score(df, summ, legacy_weight, objective),
             "legacy": _legacy(df),
             "lifetime_tax": _ltax,
             "lifetime_state_tax": _lstate,
@@ -453,6 +674,7 @@ def _run_tax_smoothing(
     n_iterations: int,
     legacy_weight: float,
     seed: int,
+    objective: str = "balanced",
 ) -> dict:
     """Rank conversion strategies by tax arbitrage alone (equal returns), then attach
     a tax-vs-premium decomposition computed at the user's real returns. See module note.
@@ -464,7 +686,7 @@ def _run_tax_smoothing(
 
     def _sim(accounts, ta, rc):
         df, summ = simulate_retirement(accounts, profile, ta, rc, spending_overrides)
-        return _score(df, summ, legacy_weight), df, summ
+        return _score(df, summ, legacy_weight, objective), df, summ
 
     # Pure tax-arbitrage baseline: not converting, scored at equal returns.
     _, noconv_equal_df, _ = _sim(eval_accounts, assumptions, {"enabled": False})
@@ -540,7 +762,7 @@ def _run_tax_smoothing(
         except Exception:
             aggressive_ref = None
 
-    return {
+    return _attach_needs({
         "baseline_result": baseline_result,
         "best_result": best_result,
         "top_results": results[:10],
@@ -551,11 +773,13 @@ def _run_tax_smoothing(
         "noconv_equal_legacy": noconv_equal_legacy,
         "aggressive_reference": aggressive_ref,
         "fill_rate_curve": compute_fill_rate_curve(
-            accounts_at_retirement, profile, assumptions, spending_overrides, legacy_weight
+            accounts_at_retirement, profile, assumptions, spending_overrides, legacy_weight,
+            objective=objective,
         ),
+        "objective": objective if objective in OBJECTIVES else "balanced",
         "return_band": None,
         "robustness": 0.0,
-    }
+    }, profile, assumptions)
 
 
 def _describe_strategy(withdrawal_strategy: str, rc: dict, accounts: list,
@@ -737,6 +961,7 @@ def run_optimizer(
     return_band: Optional[list[float]] = None,
     robustness: float = 0.0,
     conversion_objective: str = "wealth",
+    objective: str = "balanced",
 ) -> dict:
     """
     Run the strategy optimizer over `n_iterations` random trials.
@@ -767,7 +992,7 @@ def run_optimizer(
     if conversion_objective == "tax_smoothing":
         return _run_tax_smoothing(
             accounts_at_retirement, profile, assumptions, roth_conversion_baseline,
-            spending_overrides, n_iterations, legacy_weight, seed,
+            spending_overrides, n_iterations, legacy_weight, seed, objective,
         )
 
     rng = random.Random(seed)
@@ -785,7 +1010,7 @@ def run_optimizer(
         base_assumptions = {**assumptions}
         base_score, base_band_scores, base_band_metrics, base_df, base_summary = _evaluate_across_band(
             account_variants, profile, base_assumptions, roth_conversion_baseline or {"enabled": False},
-            spending_overrides, legacy_weight, robustness, center_idx,
+            spending_overrides, legacy_weight, robustness, center_idx, objective,
         )
     except Exception:
         base_df, base_summary, base_score = pd.DataFrame(), {}, float("-inf")
@@ -815,7 +1040,7 @@ def run_optimizer(
         try:
             sc, band_scores, band_metrics, ret_df, sim_summary = _evaluate_across_band(
                 account_variants, profile, trial_assumptions, rc,
-                spending_overrides, legacy_weight, robustness, center_idx,
+                spending_overrides, legacy_weight, robustness, center_idx, objective,
             )
             n_evaluated += 1
             all_scores.append(sc)
@@ -837,7 +1062,7 @@ def run_optimizer(
     best_result = results[0] if results else copy.deepcopy(baseline_result)
     best_result["label"] = "Optimized"
 
-    return {
+    return _attach_needs({
         "baseline_result": baseline_result,
         "best_result": best_result,
         "top_results": results[:10],
@@ -846,6 +1071,8 @@ def run_optimizer(
         "return_band": return_band if robust_mode else None,
         "robustness": robustness,
         "fill_rate_curve": compute_fill_rate_curve(
-            accounts_at_retirement, profile, assumptions, spending_overrides, legacy_weight
+            accounts_at_retirement, profile, assumptions, spending_overrides, legacy_weight,
+            objective=objective,
         ),
-    }
+        "objective": objective if objective in OBJECTIVES else "balanced",
+    }, profile, assumptions)
